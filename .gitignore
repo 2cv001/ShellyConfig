@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.exe
+
+# PyCharm
+.idea/
+
+# Réglages propres à cette installation (réseau, MQTT, position GPS de la prise modèle)
+shelly_reglages.json
+shelly_modele.json
+
+# Journaux et fichiers temporaires
+*.log
+*.bak
+*.tmp
+
+# Documentation non suivie dans Git
+*.odt
+
+# Sauvegardes des configurations (sans mots de passe, mais avec la position GPS)
+shelly_sauvegardes.json
+
+# Réseaux mémorisés (noms et adresses des appareils de la maison)
+shelly_reseaux.json
