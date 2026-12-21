@@ -4442,6 +4442,76 @@ def shelly_seulement(action):
     return garde
 
 
+ORDRES_COLONNES = {}  # nom d'un tableau -> ordre des colonnes choisi (shelly_reglages.json)
+
+
+def colonnes_deplacables(arbre, nom=None, au_deplacement=None):
+    """Les colonnes du tableau se déplacent en glissant leur titre (un simple clic reste un
+    tri). nom : l'ordre choisi est retenu sous ce nom (ORDRES_COLONNES), et remis à la
+    prochaine ouverture du tableau. au_deplacement : appelé après chaque déplacement."""
+    def ordre():
+        vues = [str(c) for c in arbre["displaycolumns"]]
+        return [str(c) for c in arbre["columns"]] if vues in ([], ["#all"]) else vues
+
+    def prendre(e):
+        arbre._glisse = None
+        if arbre.identify_region(e.x, e.y) == "heading":
+            col = arbre.column(arbre.identify_column(e.x), "id")
+            if col in ordre():  # pas la colonne de l'arbre (#0)
+                arbre._glisse = {"col": col, "x": e.x, "actif": False, "place": None}
+
+    def glisser(e):
+        g = arbre._glisse
+        if not g:
+            return
+        if not g["actif"]:
+            if abs(e.x - g["x"]) < 8:  # simple clic un peu tremblé : c'est un tri
+                return
+            g["actif"] = True
+            arbre.configure(cursor="sb_h_double_arrow")
+        if e.x < 15 or e.x > arbre.winfo_width() - 15:  # au bord : le tableau défile
+            arbre.xview_scroll(-20 if e.x < 15 else 20, "units")
+        o = ordre()
+        arbo = arbre.column("#0", "width") if "tree" in str(arbre["show"]) else 0
+        bords = [arbo - arbre.xview()[0] * (arbo + sum(arbre.column(c, "width") for c in o))]
+        for c in o:
+            bords.append(bords[-1] + arbre.column(c, "width"))
+        g["place"] = min(range(len(bords)), key=lambda i: abs(bords[i] - e.x))
+        repere.place(x=max(0, round(bords[g["place"]]) - 1), y=0, relheight=1)
+
+    def poser(_):
+        g, arbre._glisse = arbre._glisse, None
+        if not g or not g["actif"]:
+            return
+        repere.place_forget()
+        arbre.configure(cursor="")
+        # titre relâché d'avance : Tk ne prend pas ce geste pour un clic (donc pas de tri)
+        arbre.tk.call(arbre._w, "heading", g["col"], "state", "!pressed")
+        o = ordre()
+        i, place = o.index(g["col"]), g["place"]
+        o.insert(place - (place > i), o.pop(i))
+        if o != ordre():
+            arbre["displaycolumns"] = o
+            if nom:
+                ORDRES_COLONNES[nom] = o
+            if au_deplacement:
+                au_deplacement()
+
+    arbre._glisse = None  # titre en cours de déplacement : {"col", "x", "actif", "place"}
+    repere = tk.Frame(arbre, width=3, background="#1f5fa8")
+    if nom and isinstance(ORDRES_COLONNES.get(nom), list):
+        toutes = [str(c) for c in arbre["columns"]]
+        retenu = [c for c in ORDRES_COLONNES[nom] if c in toutes]
+        # colonne ajoutée au programme depuis : à sa place d'origine
+        for i, c in enumerate(toutes):
+            if c not in retenu:
+                retenu.insert(retenu.index(toutes[i - 1]) + 1 if i else 0, c)
+        arbre["displaycolumns"] = retenu
+    arbre.bind("<Button-1>", prendre, add="+")
+    arbre.bind("<B1-Motion>", glisser, add="+")
+    arbre.bind("<ButtonRelease-1>", poser, add="+")
+
+
 class TableauFige(ttk.Treeview):
     """Tableau dont la première colonne reste en place quand on fait défiler les autres.
     Tk ne sait pas figer une colonne : elle est affichée par un second tableau (self.fixe),
@@ -4475,11 +4545,8 @@ class TableauFige(ttk.Treeview):
         for t in (self, self.fixe):
             t.bind("<Shift-MouseWheel>", self._molette)
         self._dernier_clic, self._double_clic = (None, 0), None
-        self._glisse = None  # titre en cours de déplacement : {"col", "x", "actif", "place"}
-        self._repere = tk.Frame(self, width=3, background="#1f5fa8")
-        self.bind("<Button-1>", self._prendre_titre, add="+")
-        self.bind("<B1-Motion>", self._glisser_titre, add="+")
-        self.bind("<ButtonRelease-1>", self._poser_titre, add="+")
+        colonnes_deplacables(self, au_deplacement=lambda: self.au_deplacement
+                             and self.au_deplacement())
 
     # ---- la colonne fixe suit le tableau ----
     @staticmethod
@@ -4576,8 +4643,10 @@ class TableauFige(ttk.Treeview):
         return [str(c) for c in self["displaycolumns"]]
 
     def disposition(self):
-        """[[colonne, largeur]…] dans l'ordre affiché, la colonne fixe en tête."""
-        return [[c, self.column(c, "width")] for c in [self.fige] + self.ordre()]
+        """[[colonne, largeur]…] dans l'ordre affiché, la colonne fixe en tête, les colonnes
+        masquées à la fin (pour garder leur largeur)."""
+        return [[c, self.column(c, "width")] for c in [self.fige] + self.ordre()
+                + self.cachees()]
 
     def disposer(self, disposition=None):
         """Remet une disposition enregistrée ; sans rien : celle d'origine. Une colonne
@@ -4596,45 +4665,24 @@ class TableauFige(ttk.Treeview):
         for c in toutes:
             self.column(c, width=largeurs[c])
 
-    def _prendre_titre(self, e):
-        self._glisse = None
-        if self.identify_region(e.x, e.y) == "heading":
-            col = super().column(self.identify_column(e.x), "id")
-            self._glisse = {"col": col, "x": e.x, "actif": False, "place": None}
+    def cachees(self):
+        """Colonnes masquées (menu Affichage), dans l'ordre d'origine."""
+        vues = set(self.ordre())
+        return [c for c, _ in self.origine if c != self.fige and c not in vues]
 
-    def _glisser_titre(self, e):
-        g = self._glisse
-        if not g:
-            return
-        if not g["actif"]:
-            if abs(e.x - g["x"]) < 8:  # simple clic un peu tremblé : c'est un tri
-                return
-            g["actif"] = True
-            self.configure(cursor="sb_h_double_arrow")
-        if e.x < 15 or e.x > self.winfo_width() - 15:  # au bord : le tableau défile
-            self.xview_scroll(-20 if e.x < 15 else 20, "units")
+    def montrer(self, col, visible):
+        """Affiche ou masque une colonne (jamais la colonne fixe). Réaffichée, elle reprend
+        sa place d'origine, après la colonne qui la précédait."""
         ordre = self.ordre()
-        bords = [-self.xview()[0] * sum(self.column(c, "width") for c in ordre)]
-        for c in ordre:
-            bords.append(bords[-1] + self.column(c, "width"))
-        g["place"] = min(range(len(bords)), key=lambda i: abs(bords[i] - e.x))
-        self._repere.place(x=max(0, round(bords[g["place"]]) - 1), y=0, relheight=1)
-
-    def _poser_titre(self, _):
-        g, self._glisse = self._glisse, None
-        if not g or not g["actif"]:
+        if col == self.fige or (col in ordre) == visible:
             return
-        self._repere.place_forget()
-        self.configure(cursor="")
-        # titre relâché d'avance : Tk ne prend pas ce geste pour un clic (donc pas de tri)
-        self.tk.call(self._w, "heading", g["col"], "state", "!pressed")
-        ordre = self.ordre()
-        i, place = ordre.index(g["col"]), g["place"]
-        ordre.insert(place - (place > i), ordre.pop(i))
-        if ordre != self.ordre():
-            self["displaycolumns"] = ordre
-            if self.au_deplacement:
-                self.au_deplacement()
+        if not visible:
+            ordre.remove(col)
+        else:
+            toutes = [c for c, _ in self.origine]
+            avant = [c for c in toutes[:toutes.index(col)] if c in ordre]
+            ordre.insert(ordre.index(avant[-1]) + 1 if avant else 0, col)
+        self["displaycolumns"] = ordre
 
 
 class Appli(tk.Tk):
@@ -5539,8 +5587,7 @@ class Appli(tk.Tk):
                 ("Sauvegarder la configuration de tous les appareils", self.sauvegarder_tous),
                 ("Lire les pièces dans Jeedom", self.lire_pieces),
                 ("Mémoriser le réseau…", self.memoriser_reseau),
-                ("Comparer le réseau…", self.comparer_reseau),
-                ("Remettre les colonnes du tableau d'origine", self.liste.disposer))),
+                ("Comparer le réseau…", self.comparer_reseau))),
             ("Appareil(s) sélectionné(s)", (
                 ("Relire (remplace le formulaire)", self.lire),
                 ("Prendre comme modèle (copier)", self.prendre_modele),
@@ -5593,11 +5640,36 @@ class Appli(tk.Tk):
             self.entrees_shelly.append((BoutonEntree(b), 0))
         bouton("Livebox…", si_libre(self.noms_livebox))
         bouton("Bluetooth…", si_libre(self.capteurs_blu))
+        m = deroulant("Affichage")
+        m.configure(postcommand=lambda m=m: self._menu_affichage(m))
         m = deroulant("Configuration")
         m.add_command(label="Adresse de Jeedom…", command=si_libre(self._regler_jeedom))
         m.add_command(label="Bouton vers l'autre programme…", command=self._regler_autre)
         # vers Chauffage : à droite de Configuration, comme le bouton ShellyConfig de Chauffage
         self.b_autre = bouton(self.autre["libelle"], self._ouvrir_autre)
+
+    # ---- menu Affichage : colonnes du tableau affichées ou non ---------------
+    def _menu_affichage(self, m):
+        """Refait à chaque ouverture. Cases dessinées, comme dans Chauffage : Windows n'en
+        montre pas devant une ligne décochée."""
+        m.delete(0, "end")
+        m.add_command(label="Colonnes du tableau des appareils :", state="disabled")
+        vues = set(self.liste.ordre())
+        for c, _ in self.liste.origine:
+            if c == self.liste.fige:
+                m.add_command(label=f"☑  {self.titres[c]}   (toujours affichée)",
+                              state="disabled")
+                continue
+            coche = c in vues
+            m.add_command(label=f"{'☑' if coche else '☐'}  {self.titres[c]}",
+                          command=lambda c=c, v=not coche: self.liste.montrer(c, v))
+        m.add_separator()
+        m.add_command(label="Tout afficher", state="normal" if self.liste.cachees() else "disabled",
+                      command=lambda: [self.liste.montrer(c, True) for c in self.liste.cachees()])
+        m.add_command(label="Remettre les colonnes d'origine (ordre, largeurs, toutes affichées)",
+                      command=self.liste.disposer)
+        m.add_command(label="Les colonnes se déplacent aussi en glissant leur titre, dans tous "
+                            "les tableaux", state="disabled")
 
     # ---- bouton vers Chauffage -------------------------------------------
     @staticmethod
@@ -6077,6 +6149,7 @@ class Appli(tk.Tk):
         cols = (("quoi", "Changement", 125), ("nom", "Nom", 170), ("detail", "Détail", 330),
                 ("modele", "Modèle", 140), ("ip", "Adresse IP", 100), ("mac", "MAC", 125))
         arbre = ttk.Treeview(zone, columns=[c for c, _, _ in cols], show="headings")
+        colonnes_deplacables(arbre, "comparaison")
         for c, titre, largeur in cols:
             arbre.heading(c, text=titre, anchor="w")
             arbre.column(c, width=largeur, stretch=c == "detail")
@@ -6795,6 +6868,7 @@ class Appli(tk.Tk):
         cols = ("nom", "modele", "gen", "date", "mac")
         arbre = ttk.Treeview(cadre, columns=cols, show="headings", height=14,
                              selectmode="browse")
+        colonnes_deplacables(arbre, "restauration")
         for c, titre, w in zip(cols, ("Nom", "Modèle", "Gén.", "Sauvegardée le", "MAC"),
                                (190, 140, 45, 120, 120)):
             arbre.heading(c, text=titre)
@@ -7447,6 +7521,7 @@ class Appli(tk.Tk):
         arbre = ttk.Treeview(zone, columns=cols, show="headings", selectmode="extended",
                              height=max(8, min(24, (self.winfo_screenheight() - 380)
                                                // haut_ligne)))
+        colonnes_deplacables(arbre, "jeedom")
         selection_clavier(arbre)
         for c, titre, larg in zip(cols, ("Statut", "Commande (catalogue)", "Commande Jeedom",
                                          "Utilisée par", "Topic et chemin JSON / message"),
@@ -7663,7 +7738,7 @@ class Appli(tk.Tk):
 
         def associer(evenement):
             iid = arbre.identify_row(evenement.y)
-            if iid in existe and (arbre.identify_column(evenement.x) == "#4"
+            if iid in existe and (arbre.column(arbre.identify_column(evenement.x), "id") == "usage"
                                   or iid not in lignes or lignes[iid][0] != "adapter"):
                 c = existe[iid]
                 ou = usage_commande(etat["usages"], c, etat["eq"], objets) if etat["usages"] else None
@@ -8121,6 +8196,7 @@ class Appli(tk.Tk):
                     ("secu", "Sécurité", 90))
         arbre = ttk.Treeview(f, columns=[c for c, _, _ in colonnes], show="headings", height=8,
                              selectmode="browse")
+        colonnes_deplacables(arbre, "bluetooth")
         for c, titre, largeur in colonnes:
             arbre.heading(c, text=titre)
             arbre.column(c, width=largeur, anchor="center" if c in ("pile", "signal") else "w")
@@ -8257,6 +8333,7 @@ class Appli(tk.Tk):
         aide.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 6))
         arbre = ttk.Treeview(f, columns=("mac", "modele", "signal", "etat"), show="headings",
                              height=5, selectmode="browse")
+        colonnes_deplacables(arbre, "bluetooth_associer")
         for c, titre, largeur in (("mac", "Adresse", 140), ("modele", "Modèle", 270),
                                   ("signal", "Signal", 80), ("etat", "État", 110)):
             arbre.heading(c, text=titre)
@@ -8648,6 +8725,7 @@ class Appli(tk.Tk):
         arbre = ttk.Treeview(zone, columns=cols, show="headings",
                              height=min(n_shelly if n_shelly is not None else len(lignes),
                                         max_lignes), selectmode="extended")
+        colonnes_deplacables(arbre, "livebox")
         selection_clavier(arbre)
         lier_adresses(arbre, "ip")
         titres = dict(zip(cols, ("Nom proposé", "Nom actuel (Livebox)",
@@ -10012,6 +10090,7 @@ class Appli(tk.Tk):
         titres = dict(zip(cols, ("Appareil", "Adresse IP") + self.FAMILLES))
         arbre = ttk.Treeview(haut, columns=cols, show="headings", height=10,
                              selectmode="browse")
+        colonnes_deplacables(arbre, "diagnostic")
         symbole = {"ok": "✓", "warn": "!", "err": "✗", "info": "·"}
         rang = {"err": 3, "warn": 2, "ok": 1, "info": 0}
         tri = {"col": None, "desc": False}
@@ -10591,6 +10670,7 @@ class Appli(tk.Tk):
             zone.pack(fill="both", expand=True)
             arbre = ttk.Treeview(zone, columns=("actuel", "sera"), show="tree headings",
                                  height=min(len(groupes) + (0 if not plusieurs else 4), 16))
+            colonnes_deplacables(arbre, "recapitulatif")
             arbre.heading("#0", text="Réglage")
             arbre.heading("actuel", text="Actuellement" + (
                 "" if plusieurs else f" sur {aperçus[0]['nom']}"))
@@ -11080,6 +11160,11 @@ class Appli(tk.Tk):
             if not any(x[:1] == ["absent"] for x in memo["colonnes"] if isinstance(x, list)):
                 # disposition d'avant « (réservée) » : colonne de l'adresse trop étroite
                 self.liste.column("ip", width=max(140, self.liste.column("ip", "width")))
+        for c in memo.get("colonnes_cachees") or []:
+            if c in self.titres:
+                self.liste.montrer(c, False)
+        if isinstance(memo.get("ordres_colonnes"), dict):
+            ORDRES_COLONNES.update(memo["ordres_colonnes"])
         if memo.get("memo_mdp"):
             for k in MDP_COFFRE:
                 valeur = coffre_lire(k)
@@ -11229,6 +11314,8 @@ class Appli(tk.Tk):
         memo["autres_box"] = self.v_autres.get()
         memo["jeedom_hote"] = JEEDOM["hote"]
         memo["colonnes"] = self.liste.disposition()  # ordre et largeurs du tableau
+        memo["colonnes_cachees"] = self.liste.cachees()  # menu Affichage
+        memo["ordres_colonnes"] = ORDRES_COLONNES  # ordre des colonnes des autres tableaux
         if self.autre_memo:
             memo["autre_programme"] = self.autre_memo
         with open(FICHIER_REGLAGES, "w", encoding="utf-8") as f:

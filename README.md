@@ -23,7 +23,13 @@ bibliothèque à ajouter.
 **Recherche**
 - Trouve les Shelly du réseau et les appareils neufs à installer.
 - Liste triable et filtrable, avec la pièce (Jeedom) et le point d'accès Wi-Fi (Livebox).
-- Affiche aussi, sur demande, les autres équipements de la Livebox.
+- Affiche aussi, sur demande, les autres équipements de la Livebox, avec leur signal Wi-Fi vu
+  par la box.
+- Donne le fabricant de chaque appareil, d'après son adresse MAC, et son système (Windows,
+  Android et modèle du téléphone, Apple, Raspberry Pi, Linux…), d'après la Livebox.
+- Un clic sur une adresse IP ouvre la page de l'appareil dans le navigateur.
+- Colonnes déplaçables en glissant leur titre, dans tous les tableaux ; le menu Affichage masque
+  ou réaffiche celles du tableau principal.
 - Mémorise l'état du réseau et le compare plus tard : appareils nouveaux, absents ou modifiés.
 
 **Configuration**
@@ -136,6 +142,15 @@ bouton. La commande à lancer reçoit l'accès aux mots de passe retenus : n'y m
 
 Ne partagez pas les fichiers `shelly_*.json` : ils contiennent vos réglages, dont le lieu enregistré
 dans vos Shelly (latitude et longitude, entrées par vous ou trouvées d'après votre connexion Internet).
+
+## Accès à Internet
+
+Tout se passe sur le réseau local. Le programme ne va sur Internet que pour :
+- les mises à jour du firmware (serveurs de Shelly ; pour les anciens Gen1 qui n'y arrivent plus,
+  archive.shelly-tools.de, seulement si le fichier est identique à l'officiel) ;
+- la liste publique des fabricants de cartes réseau, téléchargée sur wireshark.org au plus une fois
+  par mois et gardée dans `shelly_fabricants.txt`. Rien de votre réseau n'est envoyé : la recherche
+  se fait sur le PC. Sans Internet, la colonne Fabricant reste vide.
 
 ## Licence
 
