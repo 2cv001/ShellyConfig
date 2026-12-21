@@ -1,5 +1,5 @@
 @echo off
-rem Cree ShellyConfig.exe a cote de shelly_config.py. Textes sans accents : la console les afficherait mal.
+rem Cree ShellyConfig.exe a cote de ShellyConfig.py. Textes sans accents : la console les afficherait mal.
 setlocal
 title Creation de ShellyConfig.exe
 cd /d "%~dp0"
@@ -17,7 +17,7 @@ if not defined PY (
 
 echo Creation de ShellyConfig.exe, moins d'une minute...
 if exist "%TRAVAIL%\ShellyConfig.exe" del "%TRAVAIL%\ShellyConfig.exe"
-%PY% -m PyInstaller --noconfirm --onefile --windowed --log-level WARN --name ShellyConfig --distpath "%TRAVAIL%" --workpath "%TRAVAIL%\build" --specpath "%TRAVAIL%" "%~dp0shelly_config.py"
+%PY% -m PyInstaller --noconfirm --onefile --windowed --log-level WARN --name ShellyConfig --distpath "%TRAVAIL%" --workpath "%TRAVAIL%\build" --specpath "%TRAVAIL%" "%~dp0ShellyConfig.py"
 if errorlevel 1 goto echec
 if not exist "%TRAVAIL%\ShellyConfig.exe" goto echec
 

@@ -11,7 +11,7 @@ maison, en local (sans le cloud Shelly), et pour créer leurs équipements dans 
 Elle gère les Shelly de la 1re génération (Shelly 1, Shelly 2.5 en relais ou en volet, Plug S…) à la
 Gen4.
 
-Un seul fichier, `shelly_config.py`. Il lui faut Windows et Python, sans aucune
+Un seul fichier, `ShellyConfig.py`. Il lui faut Windows et Python, sans aucune
 bibliothèque à ajouter.
 
 ![Fenêtre principale : liste des Shelly à gauche, réglages à droite](images/fenetre.png)
@@ -97,10 +97,10 @@ Pas de `pip install` à faire : tout ce que le programme utilise est fourni avec
 
 ## Utilisation
 
-Double-cliquer sur `shelly_config.py`, ou taper dans son dossier :
+Double-cliquer sur `ShellyConfig.py`, ou taper dans son dossier :
 
 ```
-python shelly_config.py
+python ShellyConfig.py
 ```
 
 Windows seulement : le passage d'un Wi-Fi à l'autre utilise `netsh`, et les mots
