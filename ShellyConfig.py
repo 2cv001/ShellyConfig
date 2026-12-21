@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from xml.sax.saxutils import escape
 
@@ -40,6 +41,55 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 IP_USINE = "192.168.33.1"
+
+
+def ouvrir_navigateur(ip):
+    """Ouvre la page de l'appareil dans le navigateur : https si le port 443 répond, sinon
+    http (port par défaut). Le test se fait en tâche de fond (au plus 1 s)."""
+    def ouvrir():
+        try:
+            socket.create_connection((ip, 443), timeout=1).close()
+            url = f"https://{ip}/"
+        except OSError:
+            url = f"http://{ip}/"
+        webbrowser.open(url)
+
+    threading.Thread(target=ouvrir, daemon=True).start()
+
+
+def lier_adresses(arbre, colonne):
+    """Clic sur une adresse IP de la colonne (sans Ctrl ni Maj, qui servent à la sélection) :
+    page de l'appareil dans le navigateur. Curseur en main au survol."""
+    appui = {"cellule": None}
+
+    def cellule(e):
+        if arbre.identify_region(e.x, e.y) != "cell":
+            return None
+        ligne, col = arbre.identify_row(e.y), arbre.identify_column(e.x)
+        if not ligne or arbre.column(col, "id") != colonne:
+            return None
+        ip = re.match(r"\d+\.\d+\.\d+\.\d+", arbre.set(ligne, colonne))
+        return (ligne, ip.group(0)) if ip else None
+
+    def survol(e):
+        if getattr(arbre, "_glisse", None):  # titre de colonne en cours de déplacement
+            return
+        voulu = "hand2" if cellule(e) else ""
+        if str(arbre.cget("cursor")) != voulu:
+            arbre.configure(cursor=voulu)
+
+    def appuyer(e):
+        appui["cellule"] = cellule(e) if not e.state & 0x0005 else None
+
+    def relacher(e):
+        c, appui["cellule"] = appui["cellule"], None
+        if c and c == cellule(e):
+            ouvrir_navigateur(c[1])
+
+    arbre.bind("<Motion>", survol, add="+")
+    arbre.bind("<Leave>", lambda e: arbre.configure(cursor=""), add="+")
+    arbre.bind("<Button-1>", appuyer, add="+")
+    arbre.bind("<ButtonRelease-1>", relacher, add="+")
 
 
 def choisir(parent, titre, texte, boutons):
@@ -177,6 +227,10 @@ FICHIER_SAUVEGARDES = os.path.join(DOSSIER, "shelly_sauvegardes.json")
 VERROU_SAUVEGARDES = threading.Lock()
 # Réseaux mémorisés (« Mémoriser le réseau… »), du plus ancien au plus récent
 FICHIER_RESEAUX = os.path.join(DOSSIER, "shelly_reseaux.json")
+# Fabricants des cartes réseau (début de l'adresse MAC), liste publique de Wireshark,
+# copiée en local et rafraîchie au plus une fois par mois
+FICHIER_FABRICANTS = os.path.join(DOSSIER, "shelly_fabricants.txt")
+URL_FABRICANTS = "https://www.wireshark.org/download/automated/data/manuf"
 
 
 # --------------------------------------------------------------------------
@@ -248,6 +302,16 @@ def lancer_commande(commande):
         except OSError:
             pass  # déjà arrêté : signalé par ouvrir_programme
     return p
+
+
+class BoutonEntree:
+    """Bouton de la barre, grisé comme une entrée de menu : entryconfigure(i, state=…),
+    voir Appli._maj_actions."""
+    def __init__(self, bouton):
+        self.bouton = bouton
+
+    def entryconfigure(self, _i, state):
+        self.bouton.state(["disabled" if state == "disabled" else "!disabled"])
 
 
 def ouvrir_programme(fenetre, bouton, autre, titre):
@@ -3980,6 +4044,69 @@ def _ip_num(ip):
     return tuple(int(x) for x in ip.split("."))
 
 
+_FABRICANTS = {}  # préfixe hexadécimal (6, 7 ou 9 chiffres) -> nom du fabricant
+
+
+def charger_fabricants(log=None):
+    """Remplit _FABRICANTS depuis la copie locale, téléchargée si absente ou vieille
+    de plus de 30 jours (en cas d'échec, l'ancienne copie sert encore)."""
+    try:
+        age = time.time() - os.path.getmtime(FICHIER_FABRICANTS)
+    except OSError:
+        age = None
+    if age is None or age > 30 * 86400:
+        try:
+            req = urllib.request.Request(URL_FABRICANTS, headers={"User-Agent": "ShellyConfig"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                donnees = r.read()
+            if b"\t" not in donnees[:5000]:
+                raise ValueError("contenu inattendu")
+            with open(FICHIER_FABRICANTS, "wb") as fic:
+                fic.write(donnees)
+        except Exception as e:
+            if log:
+                log(f"  liste des fabricants non téléchargée ({e})"
+                    + ("" if age is None else " : ancienne copie utilisée"))
+    if _FABRICANTS and age is not None and age <= 30 * 86400:
+        return  # déjà en mémoire et à jour
+    table = {}
+    try:
+        with open(FICHIER_FABRICANTS, encoding="utf-8", errors="replace") as fic:
+            for ligne in fic:
+                if ligne.startswith("#") or "\t" not in ligne:
+                    continue
+                parts = [p.strip() for p in ligne.split("\t")]
+                bloc, nom = parts[0], (parts[2] if len(parts) > 2 and parts[2] else parts[1])
+                bloc, _, bits = bloc.partition("/")
+                hexa = bloc.replace(":", "").upper()
+                table[hexa[:int(bits) // 4 if bits else 6]] = nom
+    except OSError:
+        pass
+    _FABRICANTS.update(table)  # d'un coup : la fenêtre peut lire pendant ce temps
+
+
+def fabricant(mac):
+    """Fabricant de la carte réseau d'après l'adresse MAC ('' si inconnu)."""
+    hexa = re.sub(r"[^0-9A-Fa-f]", "", mac or "").upper()
+    if len(hexa) < 6:
+        return ""
+    if int(hexa[:2], 16) & 2:
+        return "MAC privée (téléphone ?)"
+    for n in (9, 7, 6):
+        nom = _FABRICANTS.get(hexa[:n])
+        if nom:
+            # sans les formes juridiques (« Co.,Ltd », « Inc. »…), inutiles dans une colonne
+            court = nom
+            while True:
+                c = re.sub(r"[\s,.]+(inc|ltd|llc|co|corp|corporation|corporate|gmbh|sa|sas|"
+                           r"ag|bv|limited)[\s,.]*$", "", court, flags=re.I)
+                if c == court:
+                    break
+                court = c
+            return court.strip(" ,.") or nom
+    return ""
+
+
 def probleme_adresse(ip, mac, reseau, ping=repond_au_ping):
     """Raison pour laquelle ip ne peut pas être réservée pour mac, ou None si elle est libre.
     reseau : {"base", "baux" (mac -> ip), "occupees" (ip -> (nom, mac, actif))}."""
@@ -4038,6 +4165,57 @@ TYPES_BOX = {
 TYPES_REPETEUR = ("SAH AP", "repeteurwifi6")
 
 
+def systeme_box(d):
+    """Système de l'appareil d'après sa fiche dans la Livebox, "" si inconnu. Sources, de la
+    plus précise à la moins précise : modèle annoncé (imprimantes), navigateur vu par la box
+    (modèle des téléphones), nom annoncé en demandant l'adresse IP (option DHCP 60), liste
+    des options DHCP demandées (option 55 : chaque système a la sienne)."""
+    modele = re.search(r"Mod=([^;]+)", d.get("UserClassID") or "")
+    if modele:
+        return modele.group(1).strip()
+    vendeur = (d.get("VendorClassID") or "").strip()
+    try:
+        options = json.loads(d.get("DHCPOption55") or "[]")
+    except ValueError:
+        options = []
+    android = re.match(r"android-dhcp-(\d+)", vendeur)
+    if android:
+        texte = f"Android {android.group(1)}"
+        for a in d.get("UserAgents") or []:
+            m = re.search(r"Android [\d.]+; ([^;)]+?) Build", a.get("UserAgent") or "")
+            if m:
+                return f"{texte} ({m.group(1)})"
+        return texte
+    if vendeur.startswith("MSFT"):
+        # quelques caméras s'annoncent comme Windows, sans en avoir les options DHCP
+        return "Windows" if 31 in options and 252 in options else "se dit Windows"
+    linux = re.match(r"dhcpcd-[\d.]+:Linux-(\d+\.\d+)[^:]*:[^:]*:(\S*)", vendeur)
+    if linux:
+        ver, puce = linux.groups()
+        return (f"Raspberry Pi, Linux {ver}" if puce.startswith("BCM")
+                else f"Linux {ver}" + (f" ({puce})" if puce else ""))
+    if vendeur.startswith("udhcp"):
+        return "Linux embarqué"
+    if vendeur.startswith("shelly"):
+        return "Shelly"
+    if vendeur:
+        return {"sercomm": "Sercomm", "sagem": "Sagemcom"}.get(vendeur, vendeur)
+    o = set(options)
+    if options == [1, 3, 28, 6, 42]:
+        return "ESP (objet connecté)"
+    if {108, 162} <= o:
+        return "Apple (iPhone, iPad, Mac)"
+    if {43, 108, 114} <= o:
+        return "Android"
+    if {31, 249, 252} <= o:
+        return "Windows"
+    if {17, 40, 41} <= o:
+        return "Linux"
+    if {54, 58, 121} <= o:
+        return "Linux (dhcpcd)"
+    return ""
+
+
 class Livebox:
     def __init__(self, mdp, hote="192.168.1.1"):
         self.url = f"http://{hote}/ws"
@@ -4087,7 +4265,10 @@ class Livebox:
                  "ip": d.get("IPAddress") or "", "actif": d.get("Active"),
                  "dhcp": source(d, "dhcp"), "genre": d.get("DeviceType") or "",
                  "type": TYPES_BOX.get(d.get("DeviceType"), d.get("DeviceType") or ""),
-                 "vu": date_box(d.get("LastConnection"))}
+                 "vu": date_box(d.get("LastConnection")), "systeme": systeme_box(d),
+                 # Wi-Fi : bande connue (aussi derrière un répéteur) ; sinon câble
+                 "wifi": bool(d.get("OperatingFrequencyBand")),
+                 "signal": d.get("SignalStrength") if d.get("OperatingFrequencyBand") else None}
                 for d in liste if d.get("Key")]
 
     def points_acces(self):
@@ -4493,6 +4674,7 @@ class Appli(tk.Tk):
         self.after(60000, self._verifier_presence)
         # on part presque toujours d'un appareil existant : liste remplie dès l'ouverture
         self.after(300, self.chercher_reseau)
+        self._lancer_fabricants()
         self.protocol("WM_DELETE_WINDOW", self._quitter)
 
     # ---- construction ----------------------------------------------------
@@ -4510,23 +4692,25 @@ class Appli(tk.Tk):
         self.journal.pack(fill="both", expand=True)
         self.autre_memo = self._lire_autre()
         self.autre = self._autre_programme(self.autre_memo)
-        self.b_autre = ttk.Button(self, text=self.autre["libelle"], command=self._ouvrir_autre)
-        self.b_autre.pack(anchor="w", padx=6, pady=(6, 0))
+        # barre de boutons, comme dans Chauffage (remplie par _construire_menu)
+        self.barre_outils = ttk.Frame(self, padding=(6, 6, 6, 0))
+        self.barre_outils.pack(fill="x")
         haut = ttk.Frame(self, padding=6)
         haut.pack(fill="both", expand=True)
 
         cadre = ttk.LabelFrame(haut, text="Appareils Shelly", padding=6)
         cadre.pack(side="left", fill="both", expand=True)
         cols = ("nom", "modele", "ip", "ap", "sortie", "fw", "allume", "absent", "seuil",
-                "signal", "piece", "etat")
+                "signal", "piece", "etat", "fabricant", "systeme")
         zone = ttk.Frame(cadre)
         zone.pack(fill="both", expand=True)
-        self.liste = TableauFige(zone, cols, (130, 100, 140, 120, 165, 70, 85, 85, 75, 65, 100, 90),
-                                 height=16)
+        self.liste = TableauFige(zone, cols, (130, 100, 140, 120, 165, 70, 85, 85, 75, 65, 100, 90,
+                                              130, 150), height=16)
         selection_clavier(self.liste)
         self.titres = dict(zip(cols, ("Nom", "Modèle", "Adresse IP", "Point d'accès", "Sortie",
                                       "Firmware", "Allumé depuis", "Absent depuis",
-                                      "Seuil Wi-Fi", "Signal", "Pièce", "État")))
+                                      "Seuil Wi-Fi", "Signal", "Pièce", "État", "Fabricant",
+                                      "Système")))
         self.tri = None  # (colonne, décroissant) : clic sur un titre de colonne
         for c in cols:
             self.liste.heading(c, text=self.titres[c], command=lambda c=c: self._trier(c))
@@ -4554,7 +4738,8 @@ class Appli(tk.Tk):
         # filtre : n'affiche que les appareils dont le nom, le modèle, la pièce, le point
         # d'accès ou le nom dans la Livebox contient le texte tapé
         bf = ttk.LabelFrame(rangee1, padding=(4, 2),
-                            text="Filtrer (nom, modèle, pièce, point d'accès, nom Livebox)")
+                            text="Filtrer (nom, modèle, pièce, point d'accès, fabricant, "
+                                 "nom Livebox)")
         bf.pack(side="left", padx=(8, 0))
         self.v_filtre = tk.StringVar()
         champ = ttk.Entry(bf, textvariable=self.v_filtre, width=22)
@@ -4618,6 +4803,7 @@ class Appli(tk.Tk):
         self.liste.bind("<<TreeviewSelect>>", lambda e: (self._maj_voyant(),
                                                          self._selection_changee()), add="+")
         self.liste.lier("<Double-1>", self._double_clic)
+        lier_adresses(self.liste, "ip")
 
         # à droite, l'un ou l'autre : le formulaire des Shelly, ou celui des autres équipements
         # de la box (voir _maj_panneau) ; placé avant la liste : fenêtre étroite, c'est la
@@ -5343,7 +5529,7 @@ class Appli(tk.Tk):
 
         self.liste.lier("<Button-3>", clic_droit)
 
-        barre = tk.Menu(self)
+        barre = self.barre_outils
         menus = (
             ("Appareils", (
                 ("Chercher les appareils neufs", self.chercher_neuves),
@@ -5372,8 +5558,20 @@ class Appli(tk.Tk):
                  "sessions…", self.effacer_mdp_propres),
                 None)),
         )
+        def deroulant(titre):
+            b = ttk.Menubutton(barre, text=titre)
+            b.pack(side="left", padx=(0, 6))
+            m = tk.Menu(b, tearoff=0)
+            b.configure(menu=m)
+            return m
+
+        def bouton(titre, commande):
+            b = ttk.Button(barre, text=titre, command=commande)
+            b.pack(side="left", padx=(0, 6))
+            return b
+
         for titre_menu, entrees in menus:
-            m = tk.Menu(barre, tearoff=0)
+            m = deroulant(titre_menu)
             for e in entrees:
                 if e is None:
                     m.add_separator()
@@ -5389,17 +5587,17 @@ class Appli(tk.Tk):
                                   variable=self.v["memo_mdp"])
                 m.add_command(label="Changer le mot de passe maître…",
                               command=si_libre(self.changer_maitre))
-            barre.add_cascade(label=titre_menu, menu=m)
-        # une seule commande chacune : directement dans la barre de menu, sans sous-menu
-        barre.add_command(label="Jeedom…", command=si_libre(self.equipement_jeedom))
-        noter(barre, self.equipement_jeedom)
-        barre.add_command(label="Livebox…", command=si_libre(self.noms_livebox))
-        barre.add_command(label="Bluetooth…", command=si_libre(self.capteurs_blu))
-        m = tk.Menu(barre, tearoff=0)
+        # une seule commande chacune : un bouton, sans menu déroulant
+        b = bouton("Jeedom…", si_libre(self.equipement_jeedom))
+        if self.equipement_jeedom not in toujours:  # grisé comme les entrées Shelly
+            self.entrees_shelly.append((BoutonEntree(b), 0))
+        bouton("Livebox…", si_libre(self.noms_livebox))
+        bouton("Bluetooth…", si_libre(self.capteurs_blu))
+        m = deroulant("Configuration")
         m.add_command(label="Adresse de Jeedom…", command=si_libre(self._regler_jeedom))
         m.add_command(label="Bouton vers l'autre programme…", command=self._regler_autre)
-        barre.add_cascade(label="Configuration", menu=m)
-        self.configure(menu=barre)
+        # vers Chauffage : à droite de Configuration, comme le bouton ShellyConfig de Chauffage
+        self.b_autre = bouton(self.autre["libelle"], self._ouvrir_autre)
 
     # ---- bouton vers Chauffage -------------------------------------------
     @staticmethod
@@ -5539,7 +5737,7 @@ class Appli(tk.Tk):
         self.fw[cle] = fw
         ap = self.liste.set(cle, "ap") if existe else ""
         valeurs = (nom, modele, ip, ap, sortie, fw, allume, absent, seuil, signal, piece,
-                   etat)
+                   etat, fabricant(self._mac_de(cle)), self._systeme_de(self._mac_de(cle)))
         if cle in self.prises:
             self.liste.item(cle, values=valeurs)
         else:
@@ -5577,6 +5775,32 @@ class Appli(tk.Tk):
                 change.append(cle)
         if change:
             self._filtrer(change)
+
+    # ---- colonne « Fabricant » : d'après le début de l'adresse MAC ---------------
+    def _lancer_fabricants(self):
+        """Charge la liste des fabricants (téléchargée au besoin) sans bloquer la fenêtre,
+        puis remplit la colonne des lignes déjà affichées."""
+        def charger():
+            try:
+                charger_fabricants(self.log)
+            finally:
+                self.ui(self._afficher_fabricants)
+
+        threading.Thread(target=charger, daemon=True).start()
+
+    def _afficher_fabricants(self):
+        """Colonnes « Fabricant » et « Système » de toutes les lignes (après le chargement
+        de la liste des fabricants ou une lecture de la Livebox)."""
+        for cle in [*self.prises, *self.autres]:
+            if self.liste.exists(cle):
+                mac = self.autres[cle]["mac"] if cle in self.autres else self._mac_de(cle)
+                for col, v in (("fabricant", fabricant(mac)), ("systeme", self._systeme_de(mac))):
+                    if self.liste.set(cle, col) != v:
+                        self.liste.set(cle, col, v)
+
+    def _systeme_de(self, mac):
+        """Système de l'appareil d'après la dernière lecture de la Livebox, "" si inconnu."""
+        return next((e.get("systeme", "") for e in self.equip_box if e["mac"] == mac), "")
 
     # ---- autres équipements de la Livebox, affichés sur demande ------------------
     def _autres_choisis(self):
@@ -5625,7 +5849,12 @@ class Appli(tk.Tk):
                        "modele": " ".join(x for x in (
                            e["type"], "(MAC privée)" if mac_privee(e["mac"]) else "") if x),
                        "ap": self.ap_mac.get(e["mac"], "") if la else "",
-                       "absent": self._texte_absence(absences[cle])}
+                       "absent": self._texte_absence(absences[cle]),
+                       "fabricant": fabricant(e["mac"]), "systeme": e.get("systeme", ""),
+                       # signal vu par la box (ces appareils ne sont pas interrogés)
+                       "signal": "" if not la else (
+                           "câble" if not e.get("wifi") else
+                           f"{e['signal']} dBm" if e.get("signal") is not None else "")}
             if cle not in self.autres:
                 self.liste.insert("", "end", iid=cle, tags=("box",),
                                   values=("",) * len(self.titres))
@@ -5993,7 +6222,7 @@ class Appli(tk.Tk):
         ip = (self.prises.get(cle) or {}).get("ip", "")
         return any(texte in (x or "").casefold() for x in (
             self.liste.set(cle, "nom"), self.liste.set(cle, "modele"), self.liste.set(cle, "piece"),
-            self.liste.set(cle, "ap"), self.noms_box.get(ip)))
+            self.liste.set(cle, "ap"), self.liste.set(cle, "fabricant"), self.noms_box.get(ip)))
 
     def _filtrer(self, cles=None):
         """Masque (détache) les lignes qui ne correspondent pas au filtre, remet les autres."""
@@ -6944,6 +7173,7 @@ class Appli(tk.Tk):
         self.noms_box.update(noms)
         self.equip_box[:] = equip
         self._montrer_autres()
+        self._afficher_fabricants()
         self._lancer_presence()
 
     def _ap_lus(self, macs, bssids):
@@ -8346,9 +8576,11 @@ class Appli(tk.Tk):
             reseau = {"base": "192.168.1", "baux": box.baux_fixes() or {},
                       "plage": box.plage_dhcp(),
                       "occupees": {e["ip"]: (e["nom"], e["mac"], e["actif"]) for e in equip
-                                   if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", e["ip"] or "")}}
+                                   if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", e["ip"] or "")},
+                      "systemes": {e["mac"]: e["systeme"] for e in equip if e["mac"]}}
         finally:
             box.fermer()
+        charger_fabricants(self.log)
         par_mac = {e["mac"]: e for e in equip if e["mac"]}
         par_ip = {e["ip"]: e for e in equip if e["ip"]}
         noms = {e["ip"]: e["nom"] for e in equip if e.get("ip") and e.get("nom")}
@@ -8406,7 +8638,7 @@ class Appli(tk.Tk):
                 "Une adresse réservée peut être dedans ou au-delà ; elle doit seulement être "
                 "libre (vérifié : réservations, équipements connus de la box, ping).")).pack(
                 anchor="w", pady=(4, 0))
-        cols = ("nouveau", "livebox", "shelly", "dhcp", "ip", "reservee")
+        cols = ("nouveau", "livebox", "shelly", "dhcp", "ip", "reservee", "fabricant", "systeme")
         zone = ttk.Frame(f)
         zone.pack(fill="both", expand=True, pady=6)
         # Hauteur : toutes les lignes si possible, sans dépasser l'écran (marge pour le reste)
@@ -8417,9 +8649,10 @@ class Appli(tk.Tk):
                              height=min(n_shelly if n_shelly is not None else len(lignes),
                                         max_lignes), selectmode="extended")
         selection_clavier(arbre)
+        lier_adresses(arbre, "ip")
         titres = dict(zip(cols, ("Nom proposé", "Nom actuel (Livebox)",
-                                 "Nom du Shelly", "Nom réseau (remplace l'IP)", "Adresse IP",
-                                 "IP réservée")))
+                                 "Nom de l'appareil", "Nom réseau (remplace l'IP)", "Adresse IP",
+                                 "IP réservée", "Fabricant", "Système")))
         tri = {"col": None, "desc": False}
 
         def cle_tri(i, c):
@@ -8437,7 +8670,7 @@ class Appli(tk.Tk):
             for k, texte in titres.items():
                 arbre.heading(k, text=texte + ((" ▼" if tri["desc"] else " ▲") if k == c else ""))
 
-        for c, larg in zip(cols, (180, 180, 150, 190, 100, 110)):
+        for c, larg in zip(cols, (180, 180, 150, 190, 100, 110, 150, 170)):
             arbre.heading(c, text=titres[c], command=lambda c=c: trier(c))
             arbre.column(c, width=larg)
         defil = ttk.Scrollbar(zone, orient="vertical", command=arbre.yview)
@@ -8453,7 +8686,8 @@ class Appli(tk.Tk):
         def inserer(i):
             nom, ancien, ip, _, mac, dhcp = lignes[i]
             arbre.insert("", "end", iid=str(i), values=(nom or ancien, ancien, nom, dhcp, ip,
-                                                        texte_reservee(mac, ip)))
+                                                        texte_reservee(mac, ip), fabricant(mac),
+                                                        reseau.get("systemes", {}).get(mac, "")))
 
         for i in range(n_shelly):
             inserer(i)

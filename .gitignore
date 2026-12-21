@@ -29,3 +29,6 @@ shelly_sauvegardes.json
 
 # Réseaux mémorisés (noms et adresses des appareils de la maison)
 shelly_reseaux.json
+
+# Liste des fabricants (adresses MAC), téléchargée
+shelly_fabricants.txt
