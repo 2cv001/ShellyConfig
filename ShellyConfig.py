@@ -1657,7 +1657,8 @@ def lire_config_gen1(dev):
     se = dev.get("/settings")
     m = se.get("mqtt") or {}
     nom = se.get("name") or ""
-    mqid = m.get("id") or (se.get("device") or {}).get("hostname", "")
+    # sans les blancs en trop (le diagnostic les signale) : un envoi les retire
+    mqid = (m.get("id") or "").strip() or (se.get("device") or {}).get("hostname", "")
     serveur = m.get("server") or ""
     hote, _, port = serveur.rpartition(":") if ":" in serveur else (serveur, "", "1883")
     cfg = {"nom": nom, "cloud_off": not (se.get("cloud") or {}).get("enabled", False),
@@ -1687,7 +1688,7 @@ def mqtt_id_gen1(prefixe, nom, hote_id):
     voulu = prefixe_reel(prefixe, nom or hote_id).strip()
     if not voulu:
         return hote_id
-    reste = voulu[len("shellies/"):] if voulu.startswith("shellies/") else None
+    reste = voulu[len("shellies/"):].strip() if voulu.startswith("shellies/") else None
     return reste if reste and "/" not in reste else None
 
 
@@ -1795,6 +1796,26 @@ def appliquer_config_gen1(dev, r, log, avec_wifi, neuf=False):
         redemarrer = True
     else:
         pareils.append("MQTT désactivé")
+    # blancs en trop déjà sur l'appareil (nom, noms des sorties, MQTT même désactivé) :
+    # retirés à chaque envoi
+    propres = {}
+    if not nom and blancs_en_trop(se.get("name")):
+        propres["name"] = se["name"].strip()
+    if r["mqtt_on"] is not True:  # sinon déjà envoyés sans blancs, juste au-dessus
+        for champ, val in (("mqtt_id", m.get("id")), ("mqtt_server", m.get("server")),
+                           ("mqtt_user", m.get("user"))):
+            if blancs_en_trop(val):
+                propres[champ] = val.strip()
+    if propres:
+        regle("/settings", propres, "blanc en trop retiré : "
+              + ", ".join(f"« {x} »" for x in propres.values()))
+        redemarrer |= bool(m.get("enable")) and any(c.startswith("mqtt") for c in propres)
+    for genre in ("relay", "roller"):
+        for i, x in enumerate(se.get(genre + "s") or []):
+            if blancs_en_trop(x.get("name")):
+                regle(f"/settings/{genre}/{i}", {"name": x["name"].strip()},
+                      f"blanc en trop retiré du nom de la sortie {i + 1} : "
+                      f"« {x['name'].strip()} »")
     seuil = r.get("roam_dbm")
     roam = se.get("ap_roaming")
     if seuil is not None and isinstance(roam, dict):
@@ -2679,6 +2700,27 @@ def appliquer_config(dev, r, log, avec_wifi, modele=None):
         regle("MQTT.SetConfig", {"config": {"enable": False}}, "MQTT désactivé")
     else:
         pareils.append("MQTT désactivé")
+    # blancs en trop déjà sur l'appareil (noms, MQTT, même désactivé) : retirés à chaque envoi
+    if not r["nom"]:
+        n_ = ((tout_avant.get("sys") or {}).get("device") or {}).get("name")
+        if blancs_en_trop(n_):
+            regle("Sys.SetConfig", {"config": {"device": {"name": n_.strip()}}},
+                  f"blanc en trop retiré du nom : « {n_.strip()} »")
+    # (la sortie unique a déjà reçu le nouveau nom, s'il y en a un)
+    deja = f"switch:{switchs[0]}" if r["nom"] and len(switchs) == 1 and not covers else None
+    for k, v in tout_avant.items():
+        genre, _, n = k.partition(":")
+        if (genre in ("switch", "cover", "input") and n.isdigit() and isinstance(v, dict)
+                and k != deja and blancs_en_trop(v.get("name"))):
+            regle(f"{genre.capitalize()}.SetConfig",
+                  {"id": int(n), "config": {"name": v["name"].strip()}},
+                  f"blanc en trop retiré du nom de {k} : « {v['name'].strip()} »")
+    if r["mqtt_on"] is not True:  # sinon déjà envoyés sans blancs, juste au-dessus
+        propres = {c: mq_avant[c].strip() for c in ("topic_prefix", "server", "user")
+                   if blancs_en_trop(mq_avant.get(c))}
+        if propres:
+            regle("MQTT.SetConfig", {"config": propres}, "blanc en trop retiré (MQTT) : "
+                  + ", ".join(f"« {x} »" for x in propres.values()))
     seuil = r.get("roam_dbm")
     if seuil is not None:
         roam = dev.rpc("WiFi.GetConfig").get("roam")
@@ -2954,6 +2996,10 @@ REPARATIONS = {
               "sortie actionnée). Il reste joignable par le Wi-Fi de la maison.",
     "roam70": "Activer le changement de point d'accès sous -70 dBm (un seul réglage "
               "envoyé ; aucune sortie actionnée).",
+    "mqtt_blancs": "Retirer le blanc de ce réglage MQTT (un seul réglage envoyé ; MQTT reste "
+                   "activé ou désactivé comme il l'est ; aucune sortie actionnée). Si c'est "
+                   "l'identifiant ou le préfixe et que MQTT est activé, les topics changent : "
+                   "vérifie ensuite ceux de l'équipement dans Jeedom.",
     "rpc_ntf": "Activer les notifications RPC par MQTT (un seul réglage envoyé). "
                "L'appareil peut demander ensuite un redémarrage.",
     "redemarrer": "Redémarrer l'appareil pour appliquer les réglages en attente. Si une "
@@ -5542,7 +5588,8 @@ class Appli(tk.Tk):
         toujours = (self.chercher_neuves, self.chercher_reseau, self.ajouter_ip,
                     self.sauvegarder_tous, self.lire_pieces, self.liste.disposer,
                     self.memoriser_reseau, self.comparer_reseau,
-                    self.changer_mdp_commun, self.mettre_a_jour)  # … : voir _maj_bouton_firmware
+                    self.changer_mdp_commun, self.mettre_a_jour,  # … : voir _maj_bouton_firmware
+                    self.diagnostic)  # laisse de côté ce qui n'est pas un Shelly
 
         def noter(menu, commande):
             if commande == self.configurer:
@@ -9429,15 +9476,25 @@ class Appli(tk.Tk):
 
     # ---- vérification ----------------------------------------------------
     # ---- diagnostic (lectures seulement) -------------------------------------
-    @shelly_seulement
     def diagnostic(self):
-        cles = self.liste.selection() or [c for c in self.liste.get_children()
-                                          if c in self.prises]
+        # les autres équipements de la box sélectionnés sont laissés de côté : les contrôles
+        # (firmware, MQTT, Jeedom, sauvegarde…) passent par l'API des Shelly
+        sel = self.liste.selection()
+        autres = [c for c in sel if c in self.autres]
+        cles = [c for c in sel if c in self.prises] if sel else [
+            c for c in self.liste.get_children() if c in self.prises]
         cibles = [(c, dict(self.prises[c])) for c in cles if self.prises[c]["ssid"] is None]
         if not cibles:
-            messagebox.showinfo("Shelly", "Aucun appareil installé à diagnostiquer : lance "
-                                          "d'abord « Scan du réseau ».")
+            messagebox.showinfo("Shelly", "Aucun Shelly installé à diagnostiquer dans la "
+                                          "sélection." if sel else
+                                "Aucun appareil installé à diagnostiquer : lance d'abord "
+                                "« Scan du réseau ».")
             return
+        if autres:
+            self.log(f"Diagnostic : {len(autres)} équipement(s) qui ne sont pas des Shelly "
+                     "laissé(s) de côté (" + ", ".join(
+                         self.liste.set(c, "nom") or c for c in autres[:5])
+                     + ("…" if len(autres) > 5 else "") + ")")
         # lancé tout de suite, avec la clé Jeedom et le mot de passe de la Livebox déjà connus
         # (une partie sans eux n'est pas testée) ; le test MQTT demande seulement à l'appareil
         # de republier son état, sans commande on / off
@@ -9648,15 +9705,16 @@ class Appli(tk.Tk):
             actif, serveur = m.get("enable"), m.get("server")
             connecte = (st.get("mqtt") or {}).get("connected")
             prefixe = m.get("topic_prefix") or info["id"]
-        for quoi, valeur in (("identifiant" if gen1 else "préfixe des topics",
-                              m.get("id") if gen1 else m.get("topic_prefix")),
-                             ("serveur", serveur), ("utilisateur", m.get("user"))):
+        for quoi, champ, valeur in (
+                ("identifiant", "mqtt_id", m.get("id")) if gen1 else
+                ("préfixe des topics", "topic_prefix", m.get("topic_prefix")),
+                ("serveur", "mqtt_server" if gen1 else "server", serveur),
+                ("utilisateur", "mqtt_user" if gen1 else "user", m.get("user"))):
             if blancs_en_trop(valeur):
                 note("MQTT", "warn" if actif else "info",
                      f"{quoi} avec un blanc {blancs_en_trop(valeur)} : « {valeur} »"
                      + ("" if actif else " (sans effet tant que MQTT est désactivé)"),
-                     "→ relire sa configuration, retirer le blanc (famille MQTT), puis "
-                     "« Envoyer vers »", ("Relire (remplace le formulaire)", "lire"))
+                     "", ("Retirer le blanc…", "mqtt_blancs", {champ: valeur.strip()}))
         if not actif:
             note("MQTT", "err" if r["mqtt_on"] else "info", "MQTT désactivé",
                  "→ relire sa configuration, vérifier le formulaire, puis « Envoyer vers »"
@@ -9793,6 +9851,18 @@ class Appli(tk.Tk):
                         self._attendre_mqtt(p, mdp)
                 else:
                     self.log("  ! redémarrage annulé")
+            elif code == "mqtt_blancs":
+                propre = action[2]
+                if gen1:
+                    Shelly1(p["ip"], mdp).get(requete("/settings", propre))
+                    besoin = True  # un Gen1 n'applique ses réglages MQTT qu'au redémarrage
+                else:
+                    besoin = bool(Shelly(p["ip"], mdp).rpc(
+                        "MQTT.SetConfig", {"config": propre}).get("restart_required"))
+                self.log("  ✓ blanc retiré : " + ", ".join(f"« {v} »" for v in propre.values()))
+                if besoin:
+                    self.log("  ! appliqué au prochain redémarrage de l'appareil : bouton "
+                             "« Redémarrer… » du diagnostic, s'il le propose")
             else:
                 if gen1 and code == "roam70":
                     regler_roaming_gen1(Shelly1(p["ip"], mdp), True, -70)
