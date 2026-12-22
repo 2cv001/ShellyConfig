@@ -9438,53 +9438,13 @@ class Appli(tk.Tk):
             messagebox.showinfo("Shelly", "Aucun appareil installé à diagnostiquer : lance "
                                           "d'abord « Scan du réseau ».")
             return
-        d = tk.Toplevel(self)
-        d.title("Diagnostic")
-        d.transient(self)
-        d.attributes("-topmost", True)
-        d.resizable(False, False)
-        c = ttk.Frame(d, padding=12)
-        c.pack(fill="both")
-        noms = ", ".join(self.liste.set(k, "nom") or p["ip"] for k, p in cibles[:8])
-        ttk.Label(c, text=f"Diagnostic de {len(cibles)} appareil(s) : {noms}"
-                          + ("…" if len(cibles) > 8 else ""), wraplength=460,
-                  font=("Segoe UI", 9, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(c, text="Lectures seulement : aucune sortie n'est actionnée, rien n'est "
-                          "modifié (appareil, Jeedom, Livebox).", foreground="gray",
-                  wraplength=460).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 8))
-        v_cle, v_box = tk.StringVar(value=self.session["jeedom"]), tk.StringVar(
-            value=self.session["livebox"])
-        v_mqtt = tk.BooleanVar(value=True)
-        ttk.Label(c, text="Clé API générale Jeedom").grid(row=2, column=0, sticky="w")
-        ttk.Entry(c, textvariable=v_cle, show="•", width=34).grid(row=2, column=1, sticky="w")
-        ttk.Label(c, text="Mot de passe de la Livebox").grid(row=3, column=0, sticky="w",
-                                                              pady=(4, 0))
-        ttk.Entry(c, textvariable=v_box, show="•", width=34).grid(row=3, column=1, sticky="w",
-                                                                  pady=(4, 0))
-        ttk.Label(c, text="(vide = partie non testée)",
-                  foreground="gray").grid(row=4, column=1, sticky="w")
-        ttk.Checkbutton(c, variable=v_mqtt, text="Test MQTT de bout en bout : demander à "
-                        "l'appareil de republier son état\n(« update » / lecture d'état ; "
-                        "aucune commande on / off / toggle)").grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
-
-        def lancer():
-            cle_api, mdp_box, actif = v_cle.get().strip(), v_box.get().strip(), v_mqtt.get()
-            for genre, val in (("jeedom", cle_api), ("livebox", mdp_box)):
-                if val and val != self.session[genre]:
-                    self._garder_session(genre, val)
-            if cle_api and not JEEDOM["hote"] and not self._demander_adresse_jeedom(d):
-                return
-            d.destroy()
-            self._tache(self._diagnostic, cibles, self._formulaire(), cle_api, mdp_box, actif)
-
-        b = ttk.Frame(c)
-        b.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
-        ttk.Button(b, text="Lancer le diagnostic", command=lancer).pack(side="left", padx=4)
-        ttk.Button(b, text="Annuler", command=d.destroy).pack(side="left")
-        d.bind("<Return>", lambda e: lancer())
-        d.bind("<Escape>", lambda e: d.destroy())
-        d.grab_set()
+        # lancé tout de suite, avec la clé Jeedom et le mot de passe de la Livebox déjà connus
+        # (une partie sans eux n'est pas testée) ; le test MQTT demande seulement à l'appareil
+        # de republier son état, sans commande on / off
+        cle_api, mdp_box = self.session["jeedom"], self.session["livebox"]
+        if cle_api and not JEEDOM["hote"] and not self._demander_adresse_jeedom(self):
+            cle_api = ""
+        self._tache(self._diagnostic, cibles, self._formulaire(), cle_api, mdp_box, True)
 
     FAMILLES = ("Appareil", "Wi-Fi", "MQTT", "Jeedom", "Livebox", "Sauvegarde")
 
