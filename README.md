@@ -22,10 +22,11 @@ bibliothèque à ajouter.
 
 **Recherche**
 - Trouve les Shelly du réseau et les appareils neufs à installer.
-- Liste triable et filtrable, avec la pièce (Jeedom) et le point d'accès Wi-Fi (Livebox).
+- Liste triable et filtrable, avec la pièce (Jeedom), le point d'accès Wi-Fi (Livebox) et le nom DNS
+  donné par la box. Clic droit sur une case : copier sa valeur.
 - Affiche aussi, sur demande, les autres équipements de la Livebox, avec leur signal Wi-Fi vu
   par la box.
-- Donne le fabricant de chaque appareil, d'après son adresse MAC, et son système (Windows,
+- Donne le fabricant de chaque appareil, d'après son adresse MAC (affichée aussi), et son système (Windows,
   Android et modèle du téléphone, Apple, Raspberry Pi, Linux…), d'après la Livebox.
 - Un clic sur une adresse IP ouvre la page de l'appareil dans le navigateur.
 - Colonnes déplaçables en glissant leur titre, dans tous les tableaux ; le menu Affichage masque
@@ -56,6 +57,8 @@ bibliothèque à ajouter.
 
 **Jeedom** (plugin jMQTT)
 - Crée l'équipement d'un Shelly avec ses commandes.
+- Change son nom, sa pièce, sa catégorie et sa visibilité depuis le formulaire, sur un ou plusieurs
+  appareils ; les commandes ne sont pas touchées.
 - Vérifie un équipement existant et corrige ses commandes sur place : scénarios et historique
   sont conservés.
 - Remplace un appareil Zigbee2MQTT par un Shelly en gardant l'équipement.
@@ -81,6 +84,7 @@ Configuration.
 **Livebox** (Orange, facultatif)
 - Renomme les équipements dans la box.
 - Réserve ou libère leurs adresses IP.
+- Supprime de la box un équipement absent qui ne sert plus, avec sa réservation (clic droit).
 
 **Capteurs Bluetooth** (Shelly BLU)
 - Associe les capteurs à un Shelly Gen3 ou Pro qui relaie leurs mesures.

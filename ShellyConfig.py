@@ -1040,6 +1040,18 @@ LIGNES_MQTT = {"mqtt_on", "mqtt_serveur", "mqtt_user", "mqtt_mdp", "mqtt_prefixe
 # lignes « actions » : la case est elle-même le réglage (pas de valeur à côté)
 LIGNES_ACTIONS = ("couper_ap", "maj", "nom_livebox", "jeedom")
 LIB_LIVEBOX, LIB_JEEDOM = "nom dans la Livebox", "équipement Jeedom"
+LIB_DNS = "nom DNS (Livebox)"
+AVIS_DNS = ("l'ancien nom DNS « {} » ne marchera plus : vérifie que rien ne l'utilise (Jeedom, "
+            "scripts, MQTT, raccourcis…)")
+DNS_INVALIDE = ("Nom DNS : seulement des lettres sans accent, des chiffres et des tirets (pas au "
+                "début ni à la fin), 63 au plus, sans espace ni point.")
+# lignes de l'équipement jMQTT -> libellé du récapitulatif ; écrites dans Jeedom, pas dans l'appareil
+LIGNES_JEEDOM = {"jeedom_nom": "nom dans Jeedom", "jeedom_piece": "pièce dans Jeedom",
+                 "jeedom_categorie": "catégorie dans Jeedom",
+                 "jeedom_visible": "visible dans Jeedom"}
+CATEGORIES_JEEDOM = {"light": "Lumière", "energy": "Énergie", "opening": "Ouvrant",
+                     "heating": "Chauffage", "automatism": "Automatisme",
+                     "multimedia": "Multimédia", "security": "Sécurité", "default": "Autre"}
 
 
 # Tous les autres réglages d'un appareil : une ligne chacun, d'après l'appareil relu ou copié.
@@ -1164,6 +1176,14 @@ AIDES_LIGNES = {
     "maj": "Installe la dernière version stable du firmware, téléchargée chez Shelly. "
            "L'appareil redémarre.",
     "nom_livebox": "Nom sous lequel la Livebox montre l'appareil dans la liste du réseau.",
+    "dns": "Nom qui remplace l'adresse IP sur le réseau de la maison (avec ou sans .home). Il est "
+           "retenu par la Livebox : l'appareil lui-même ne reçoit rien.",
+    "jeedom_nom": "Nom de l'équipement jMQTT de cet appareil. Par défaut, celui du Shelly. Les "
+                  "scénarios suivent : Jeedom retient ses commandes par leur numéro.",
+    "jeedom_piece": "Objet parent de l'équipement dans Jeedom (la colonne « Pièce »).",
+    "jeedom_categorie": "Catégorie de l'équipement dans Jeedom : couleur et filtre du Dashboard.",
+    "jeedom_visible": "Équipement montré ou non sur le Dashboard de Jeedom. Caché, il marche "
+                      "toujours.",
     "jeedom": "Ouvre la fenêtre qui crée ou complète l'équipement jMQTT de cet appareil. Rien "
               "n'est écrit dans Jeedom sans confirmation.",
     "plannings": "Allumages et extinctions programmés dans l'appareil lui-même : ils marchent "
@@ -3139,54 +3159,84 @@ def noms_en_dur(s, gen1):
 _RESOLUS = {}
 
 
-def resoudre_par_box(nom, serveur="192.168.1.1", timeout=2):
-    """Adresse IPv4 que donne le DNS de la box pour ce nom, tel quel (comme le demande un
-    Shelly, sans ajouter .home), ou None. Résultat gardé pendant la session du diagnostic."""
-    if (nom, serveur) in _RESOLUS:
-        return _RESOLUS[(nom, serveur)]
+def _dns_box(nom, genre, serveur, timeout):
+    """Question posée directement au DNS de la box. genre : 1 (nom → adresse IPv4) ou 12
+    (adresse → nom). Rend la première réponse, "" si la box ne connaît pas, None si elle n'a
+    pas répondu."""
     import random
     import struct
     ident = random.randint(0, 0xFFFF)
     try:
         question = b"".join(bytes([len(x)]) + x.encode("ascii") for x in nom.split(".") if x)
-    except UnicodeEncodeError:
-        return None
+    except (UnicodeEncodeError, ValueError):
+        return ""
     paquet = struct.pack(">HHHHHH", ident, 0x0100, 1, 0, 0, 0) + question + b"\0" \
-        + struct.pack(">HH", 1, 1)
-    ip = None
+        + struct.pack(">HH", genre, 1)
+
+    def lire_nom(pos):
+        """(nom, position après lui) ; un nom peut renvoyer plus haut dans la réponse."""
+        morceaux, suite = [], None
+        for _ in range(64):  # réponse abîmée : pas de boucle sans fin
+            n = rep_[pos]
+            if n == 0:
+                return ".".join(morceaux), suite or pos + 1
+            if n & 0xC0 == 0xC0:
+                suite = suite or pos + 2
+                pos = (n & 0x3F) << 8 | rep_[pos + 1]
+            else:
+                morceaux.append(rep_[pos + 1:pos + 1 + n].decode("utf-8", "replace"))
+                pos += n + 1
+        raise ValueError("nom DNS illisible")
+
     so = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         so.settimeout(timeout)
         so.sendto(paquet, (serveur, 53))
         rep_, _ = so.recvfrom(1500)
         rid, _, nq, nr = struct.unpack(">HHHH", rep_[:8])
+        if rid != ident:
+            return None
         pos = 12
-
-        def sauter_nom(pos):
-            while True:
-                n = rep_[pos]
-                if n == 0:
-                    return pos + 1
-                if n & 0xC0 == 0xC0:
-                    return pos + 2
-                pos += n + 1
-
         for _ in range(nq):
-            pos = sauter_nom(pos) + 4
+            pos = lire_nom(pos)[1] + 4
         for _ in range(nr):
-            pos = sauter_nom(pos)
+            pos = lire_nom(pos)[1]
             typ, _, _, lg = struct.unpack(">HHIH", rep_[pos:pos + 10])
             pos += 10
-            if typ == 1 and lg == 4 and rid == ident:
-                ip = ".".join(str(b) for b in rep_[pos:pos + 4])
-                break
+            if typ == genre:
+                return (".".join(str(b) for b in rep_[pos:pos + 4]) if genre == 1
+                        else lire_nom(pos)[0])
             pos += lg
+        return ""
     except Exception:
-        ip = None
+        return None
     finally:
         so.close()
-    _RESOLUS[(nom, serveur)] = ip
-    return ip
+
+
+def resoudre_par_box(nom, serveur="192.168.1.1", timeout=2):
+    """Adresse IPv4 que donne le DNS de la box pour ce nom, tel quel (comme le demande un
+    Shelly, sans ajouter .home), ou None. Résultat gardé pendant la session du diagnostic."""
+    if (nom, serveur) not in _RESOLUS:
+        _RESOLUS[(nom, serveur)] = _dns_box(nom, 1, serveur, timeout) or None
+    return _RESOLUS[(nom, serveur)]
+
+
+def nom_dns(ip, serveur="192.168.1.1", timeout=2):
+    """Nom que le DNS de la box donne à cette adresse, sans « .home » (la box répond avec ou
+    sans), "" si aucun, None si elle n'a pas répondu. Sans mot de passe."""
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip or ""):
+        return ""
+    nom = _dns_box(".".join(reversed(ip.split("."))) + ".in-addr.arpa", 12, serveur, timeout)
+    return nom and nom.removesuffix(".home")
+
+
+def nom_dns_valide(texte):
+    """Nom DNS tapé, mis en forme : sans « .home », en minuscules (majuscules et minuscules
+    sont équivalentes pour le DNS). None s'il contient autre chose que lettres sans accent,
+    chiffres et tirets."""
+    nom = texte.strip().lower().removesuffix(".home")
+    return nom if re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", nom) else None
 
 
 def mise_a_jour_ou_redemarrage(dev, redemarrer, maj, log):
@@ -3548,6 +3598,62 @@ def usages_jeedom(jd, log):
             if i != str(c.get("id")):
                 par_id.setdefault(i, []).append(ou)
     return {"humain": humain, "id": par_id, "ids": ids}
+
+
+def resume_equipement(e, objets):
+    """Ce que le formulaire montre d'un équipement Jeedom. objets : {numéro: nom}."""
+    cat = e.get("category") or {}
+    if isinstance(cat, str):
+        try:
+            cat = json.loads(cat)
+        except ValueError:
+            cat = {}
+    actives = [t for k, t in CATEGORIES_JEEDOM.items()
+               if isinstance(cat, dict) and str(cat.get(k)) == "1"]
+    return {"id": str(e["id"]), "jeedom_nom": e.get("name") or "",
+            "jeedom_piece": objets.get(str(e.get("object_id")), ""),
+            "jeedom_categorie": ", ".join(actives),
+            "jeedom_visible": str(e.get("isVisible")) == "1"}
+
+
+def abonnement(e):
+    """Topic écouté par un équipement jMQTT."""
+    return ((e.get("configuration") or {}).get("auto_add_topic") or "").strip()
+
+
+def regler_equipement(jd, ident, voulu, objets):
+    """Écrit nom, pièce, catégorie, visibilité (clés de LIGNES_JEEDOM) d'un équipement jMQTT,
+    puis relit. La liste des commandes n'est pas envoyée : Jeedom n'y touche pas.
+    Rend (résumé relu, commandes disparues)."""
+    avant = jd.appel("eqLogic::fullById", id=ident)
+    r0 = resume_equipement(avant, objets)
+    nom = voulu.get("jeedom_nom", r0["jeedom_nom"])
+    params = {"eqType_name": "jMQTT", "id": ident, "name": nom}
+    objet = str(avant.get("object_id") or "")
+    if "jeedom_piece" in voulu:
+        objet = next((i for i, n in objets.items() if n == voulu["jeedom_piece"]), None)
+        if objet is None:
+            raise ErreurShelly(f"la pièce « {voulu['jeedom_piece']} » n'existe plus dans Jeedom")
+        params["object_id"] = objet
+    if "jeedom_categorie" in voulu:
+        params["category"] = {k: "1" if n == voulu["jeedom_categorie"] else "0"
+                              for k, n in CATEGORIES_JEEDOM.items()}
+    if "jeedom_visible" in voulu:
+        params["isVisible"] = "1" if voulu["jeedom_visible"] else "0"
+    # Jeedom refuse deux équipements de même nom dans la même pièce
+    double = next((e for e in jd.appel("eqLogic::all") if str(e["id"]) != str(ident)
+                   and (e.get("name") or "").casefold() == nom.casefold()
+                   and str(e.get("object_id") or "") == objet), None)
+    if double:
+        raise ErreurShelly(f"un autre équipement s'appelle déjà « {nom} » dans la pièce "
+                           f"{objets.get(objet, 'Aucun')} (n° {double['id']}) : rien n'est changé")
+    jd.appel("eqLogic::save", **params)
+    apres = jd.appel("eqLogic::fullById", id=ident)
+    restent = {str(c["id"]) for c in apres.get("cmds") or []}
+    perdues = [c["name"] for c in avant.get("cmds") or [] if str(c["id"]) not in restent]
+    if abonnement(apres) != abonnement(avant):
+        perdues.append(f"abonnement {abonnement(avant)}")
+    return resume_equipement(apres, objets), perdues
 
 
 def references_cassees(c, ids):
@@ -4131,6 +4237,11 @@ def charger_fabricants(log=None):
     _FABRICANTS.update(table)  # d'un coup : la fenêtre peut lire pendant ce temps
 
 
+def mac_lisible(mac):
+    """« C1C1C1C1C1C1 » → « C1:C1:C1:C1:C1:C1 »"""
+    return ":".join(mac[i:i + 2] for i in range(0, len(mac), 2))
+
+
 def fabricant(mac):
     """Fabricant de la carte réseau d'après l'adresse MAC ('' si inconnu)."""
     hexa = re.sub(r"[^0-9A-Fa-f]", "", mac or "").upper()
@@ -4309,7 +4420,8 @@ class Livebox:
         return [{"cle": d.get("Key"), "nom": d.get("Name") or "",
                  "mac": (d.get("PhysAddress") or "").replace(":", "").upper(),
                  "ip": d.get("IPAddress") or "", "actif": d.get("Active"),
-                 "dhcp": source(d, "dhcp"), "genre": d.get("DeviceType") or "",
+                 "dhcp": source(d, "dhcp"),
+                 "dns": source(d, "dns").lower().removesuffix(".home"), "genre": d.get("DeviceType") or "",
                  "type": TYPES_BOX.get(d.get("DeviceType"), d.get("DeviceType") or ""),
                  "vu": date_box(d.get("LastConnection")), "systeme": systeme_box(d),
                  # Wi-Fi : bande connue (aussi derrière un répéteur) ; sinon câble
@@ -4404,6 +4516,32 @@ class Livebox:
         rep = self._appel(f"Devices.Device.{cle}", "setName", {"name": nom, "source": "webui"})
         if rep.get("errors") or rep.get("status") is False:
             raise ErreurShelly(f"Livebox : renommage refusé ({str(rep)[:200]})")
+
+    def oublier(self, cle):
+        """Efface un équipement de la liste de la box (sa réservation est à part : voir
+        liberer). À ne faire que s'il est déconnecté, comme la page web de la box. Vérifié."""
+        rep = self._appel("Devices", "destroyDevice", {"key": cle})
+        if rep.get("errors") or rep.get("status") is False:
+            raise ErreurShelly(f"Livebox : suppression refusée ({str(rep)[:200]})")
+        for attente in (0, 1, 2):  # la box peut mettre un instant à le prendre en compte
+            time.sleep(attente)
+            if all(e["cle"] != cle for e in self.equipements()):
+                return
+        raise ErreurShelly("Livebox : l'équipement est toujours dans sa liste")
+
+    def nommer_dns(self, cle, nom):
+        """Change le nom DNS d'un équipement (pas son nom affiché). Vérifié par relecture."""
+        rep = self._appel(f"Devices.Device.{cle}", "setName", {"name": nom, "source": "dns"})
+        if rep.get("errors") or rep.get("status") is False:
+            raise ErreurShelly(f"Livebox : nom DNS refusé ({str(rep)[:200]})")
+        lu = None
+        for attente in (0, 1, 2):  # la box peut mettre un instant à le prendre en compte
+            time.sleep(attente)
+            lu = next((e["dns"] for e in self.equipements() if e["cle"] == cle), None)
+            if lu == nom:
+                return
+        raise ErreurShelly("Livebox : le nom DNS demandé n'est pas en place"
+                           + (f" (elle a « {lu} »)" if lu else ""))
 
     def changer_type(self, cle, genre):
         """Change le type (DeviceType) d'un équipement. Vérifié par relecture."""
@@ -4794,17 +4932,17 @@ class Appli(tk.Tk):
 
         cadre = ttk.LabelFrame(haut, text="Appareils Shelly", padding=6)
         cadre.pack(side="left", fill="both", expand=True)
-        cols = ("nom", "modele", "ip", "ap", "sortie", "fw", "allume", "absent", "seuil",
-                "signal", "piece", "etat", "fabricant", "systeme")
+        cols = ("nom", "modele", "ip", "dns", "ap", "sortie", "fw", "allume", "absent", "seuil",
+                "signal", "piece", "etat", "mac", "fabricant", "systeme")
         zone = ttk.Frame(cadre)
         zone.pack(fill="both", expand=True)
-        self.liste = TableauFige(zone, cols, (130, 100, 140, 120, 165, 70, 85, 85, 75, 65, 100, 90,
-                                              130, 150), height=16)
+        self.liste = TableauFige(zone, cols, (130, 100, 140, 140, 120, 165, 70, 85, 85, 75, 65, 100, 90,
+                                              125, 130, 150), height=16)
         selection_clavier(self.liste)
-        self.titres = dict(zip(cols, ("Nom", "Modèle", "Adresse IP", "Point d'accès", "Sortie",
+        self.titres = dict(zip(cols, ("Nom", "Modèle", "Adresse IP", "Nom DNS", "Point d'accès", "Sortie",
                                       "Firmware", "Allumé depuis", "Absent depuis",
-                                      "Seuil Wi-Fi", "Signal", "Pièce", "Mot de passe", "Fabricant",
-                                      "Système")))
+                                      "Seuil Wi-Fi", "Signal", "Pièce", "Mot de passe",
+                                      "Adresse MAC", "Fabricant", "Système")))
         self.tri = None  # (colonne, décroissant) : clic sur un titre de colonne
         for c in cols:
             self.liste.heading(c, text=self.titres[c], command=lambda c=c: self._trier(c))
@@ -4833,9 +4971,9 @@ class Appli(tk.Tk):
         for x in self.boutons:
             x.pack(side="left", padx=2)
         # filtre : n'affiche que les appareils dont le nom, le modèle, la pièce, le point
-        # d'accès ou le nom dans la Livebox contient le texte tapé
+        # d'accès, le nom DNS, l'adresse MAC, le fabricant ou le nom dans la Livebox contient le texte tapé
         bf = ttk.LabelFrame(rangee1, padding=(4, 2),
-                            text="Filtrer (nom, modèle, pièce, point d'accès, fabricant, "
+                            text="Filtrer (nom, modèle, pièce, point d'accès, DNS, MAC, fabricant, "
                                  "nom Livebox)")
         bf.pack(side="left", padx=(8, 0))
         self.v_filtre = tk.StringVar()
@@ -4860,6 +4998,9 @@ class Appli(tk.Tk):
         self.equip_box = []  # équipements lus dans la Livebox (voir Livebox.equipements)
         self.autres = {}  # iid (« box:MAC ») -> équipement affiché, jamais dans self.prises
         self.caches = set()  # iid masqués par le filtre (détachés de la liste)
+        self.dns = {}  # IP -> nom donné par le DNS de la box
+        self._dns_prevu = None  # lecture des noms DNS programmée
+        self._dns_en_cours = False
         self.noms_box = {}  # IP -> nom de l'équipement dans la Livebox
         self._noms_box_en_cours = False
         self._apres_box = []  # à faire après la lecture de la Livebox en cours
@@ -4894,6 +5035,9 @@ class Appli(tk.Tk):
         self.seuils = {}  # iid -> (heure de lecture, seuil de changement de point d'accès)
         self.pieces = {}  # iid -> pièce (objet Jeedom) de l'équipement jMQTT de l'appareil
         self.prefixes = {}  # iid -> préfixe des topics MQTT lu sur l'appareil
+        # iid -> resume_equipement de son équipement jMQTT ; None : il n'en a pas ; absent : pas lu
+        self.equip_jeedom = {}
+        self.objets_jeedom = {}  # numéro -> pièce (objet Jeedom)
         self._pieces_en_cours = False
         self.mdp_propres = {}  # iid -> mot de passe propre à l'appareil (sinon : le commun)
         self.non_retenus = set()  # iid dont le mot de passe propre n'est pas gardé à la fermeture
@@ -4938,8 +5082,6 @@ class Appli(tk.Tk):
         self.texte_modele = tk.StringVar()
         ttk.Label(colonne, textvariable=self.texte_modele, foreground="gray",
                   wraplength=430).pack(anchor="w", pady=(0, 4))
-        self.titre_formulaire = ttk.Label(colonne, text="Réglages à envoyer", wraplength=420,
-                                          font=("Segoe UI", 11, "bold"))
         # formulaire dans un canevas : barre de défilement quand la fenêtre est trop basse
         # (sinon le bas du formulaire est coupé)
         cadre = self.zone_formulaire = ttk.Frame(colonne)
@@ -4949,7 +5091,11 @@ class Appli(tk.Tk):
         defil = ttk.Scrollbar(cadre, orient="vertical", command=toile.yview)
         toile.configure(yscrollcommand=defil.set)
         toile.pack(side="left", fill="both", expand=True)
-        f = ttk.LabelFrame(toile, labelwidget=self.titre_formulaire, padding=6)
+        f = ttk.LabelFrame(toile, padding=6)
+        # titre créé dans le cadre : ailleurs, il déborderait de la zone en défilant
+        self.titre_formulaire = ttk.Label(f, text="Réglages à envoyer", wraplength=420,
+                                          font=("Segoe UI", 11, "bold"))
+        f.configure(labelwidget=self.titre_formulaire)
         toile.create_window((0, 0), window=f, anchor="nw")
         self.cadre_formulaire = f
 
@@ -5126,7 +5272,26 @@ class Appli(tk.Tk):
         case(fa, "Modifier (ou ajouter) le nom de l'appareil", "nom_livebox", True)
         aide(fa, "même nom que sur l'appareil : le nouveau si « Nom » est coché, sinon l'actuel")
 
+        champ(fa, case(fa, "Nom DNS", "dns"), "dns")
+        aide(fa, "sans accent ni espace", 1)
+        self._cle_dns = None  # appareil dont le nom DNS est montré
+
         fa = self.familles["Jeedom"]
+        champ(fa, case(fa, "Nom dans Jeedom", "jeedom_nom"), "jeedom_nom")
+        n = case(fa, "Pièce", "jeedom_piece")
+        liste(fa, n, "jeedom_piece", [], largeur=22)
+        self.choix_piece = fa["corps"].grid_slaves(row=n, column=1)[0]
+        # pièces pas encore lues : ouvrir la liste les lit (clé Jeedom demandée si besoin)
+        self.choix_piece.configure(postcommand=lambda: (
+            None if self.objets_jeedom else self.after_idle(self.lire_pieces)))
+        liste(fa, case(fa, "Catégorie", "jeedom_categorie"), "jeedom_categorie",
+              list(CATEGORIES_JEEDOM.values()), largeur=22)
+        choix(fa, case(fa, "Visible sur le Dashboard", "jeedom_visible"), "jeedom_visible",
+              ((True, "oui"), (False, "non")), True)
+        self.aide_jeedom = ttk.Label(fa["corps"], foreground="gray", wraplength=370)
+        self.aide_jeedom.grid(row=fa["corps"].grid_size()[1], column=0, columnspan=2, sticky="w",
+                              padx=(20, 0))
+        self._nom_jeedom = ""  # nom proposé d'office
         case(fa, "Ouvrir « Équipement Jeedom » après l'envoi", "jeedom", True)
 
         for fa in self.familles.values():  # explications au survol
@@ -5336,7 +5501,7 @@ class Appli(tk.Tk):
 
     # ---- formulaire des autres équipements de la Livebox ------------------------
     # ce qui peut être changé (clés de self.equip_box)
-    LIGNES_BOX = (("nom", "Nom"), ("type", "Type"), ("reservee", "Adresse IP réservée"))
+    LIGNES_BOX = (("nom", "Nom"), ("dns", "Nom DNS"), ("type", "Type"), ("reservee", "Adresse IP réservée"))
 
     def _construire_panneau_box(self, droite, modele):
         """Même allure et même usage que celui des Shelly : une case par ligne, puis
@@ -5364,7 +5529,7 @@ class Appli(tk.Tk):
                 e.bind("<MouseWheel>", lambda _: "break")  # la molette changerait la valeur
             else:
                 e = ttk.Entry(self.corps_box, textvariable=self.v_box[k],
-                              width=32 if k == "nom" else 15)
+                              width=15 if k == "reservee" else 32)
             self.champs_box[k] = e
             e.grid(row=n, column=1, sticky="w", padx=(6, 0), pady=1)
             e.bind("<Return>", lambda _: None if self.occupe else self.configurer())
@@ -5410,7 +5575,7 @@ class Appli(tk.Tk):
             return
         e = self.autres[autres[0]]
         lu = {k: e.get(k) or "" for k in self.v_box}
-        depart = dict(lu, reservee=lu["reservee"] or e["ip"] or "")
+        depart = dict(lu, reservee=lu["reservee"] or e["ip"] or "", dns=self._dns_de(e))
         if (self.cle_box != autres[0] or lu != self.lu_box  # autre ligne, ou box relue
                 or depart != self.depart_box):
             garder = {k for k in lu if self.cle_box == autres[0] and self.coches_box[k].get()
@@ -5439,8 +5604,22 @@ class Appli(tk.Tk):
                "Pas de réservation : coche la case pour que la Livebox lui donne toujours "
                "l'adresse inscrite. ")
             + "Si elle est déjà prise, rien n'est envoyé et une adresse libre est proposée.\n"
+            "Nom DNS : lettres sans accent, chiffres et tirets ; il marche avec ou sans .home.\n"
             "Ces réglages sont faits dans la box : l'équipement lui-même ne reçoit rien."))
         self.aide_box.pack(anchor="w", pady=(4, 0))
+
+    @staticmethod
+    def _dns_pris(dns, ip, equip=(), cle=None):
+        """Qui a déjà ce nom DNS (autre équipement de la box, ou autre adresse), "" si libre."""
+        autre = next((x["nom"] or x["mac"] for x in equip
+                      if x["cle"] != cle and x.get("dns") == dns), None)
+        repond = _dns_box(dns, 1, "192.168.1.1", 2)
+        return " et ".join(x for x in (autre, repond if repond != ip else None) if x)
+
+    def _dns_de(self, e):
+        """Nom DNS d'un équipement de la box : celui qu'elle a noté, sinon celui que son DNS
+        répond pour son adresse actuelle."""
+        return e.get("dns") or (self.dns.get(e["ip"], "") if e.get("actif") else "")
 
     def _coller_box(self):
         """« Envoyer vers » pour un équipement de la Livebox qui n'est pas un Shelly."""
@@ -5453,6 +5632,11 @@ class Appli(tk.Tk):
         if voulu.get("nom") == "":
             messagebox.showinfo("Livebox", "Tape d'abord le nouveau nom.")
             return
+        if "dns" in voulu:
+            voulu["dns"] = nom_dns_valide(voulu["dns"])
+            if not voulu["dns"]:
+                messagebox.showinfo("Livebox", DNS_INVALIDE)
+                return
         if voulu.get("type") == "":
             messagebox.showinfo("Livebox", "Choisis d'abord le type dans la liste.")
             return
@@ -5462,7 +5646,8 @@ class Appli(tk.Tk):
                                                f" (adresse actuelle : {e['ip']})."
                                                if e["ip"] else "."))
             return
-        if all(v == (e.get(k) or "") for k, v in voulu.items()):
+        if all(v == (self._dns_de(e) if k == "dns" else e.get(k) or "")
+               for k, v in voulu.items()):
             messagebox.showinfo("Livebox", "Les réglages cochés ont déjà ces valeurs : rien à "
                                            "changer.")
             return
@@ -5485,6 +5670,16 @@ class Appli(tk.Tk):
                 return
             mac, qui = actuel["mac"], actuel["nom"] or actuel["mac"]
             nom, ip = voulu.get("nom"), voulu.get("reservee")
+            dns, dns_avant = voulu.get("dns"), self._dns_de(actuel)
+            if dns == dns_avant:
+                dns = None
+            if dns:  # déjà le nom d'un autre : rien n'est écrit
+                qui_ = self._dns_pris(dns, actuel["ip"], equip, actuel["cle"])
+                if qui_:
+                    self.log(f"  ✗ nom DNS « {dns} » déjà pris ({qui_}) : rien n'est changé")
+                    self.prevenir("Livebox", f"Le nom DNS « {dns} » est déjà pris ({qui_}).\n\n"
+                                             "Rien n'a été envoyé : choisis-en un autre.")
+                    return
             if nom:
                 demande, nom = nom, self._nom_libre(equip, actuel, nom)
                 if nom != demande:  # autre nom choisi, ou renoncé : le formulaire suit
@@ -5495,6 +5690,8 @@ class Appli(tk.Tk):
             genre = next((g for g, t in TYPES_BOX.items() if t == type_), None)
             if type_ == actuel["type"] or actuel["genre"] in TYPES_REPETEUR:
                 genre = None
+            if dns:
+                lignes.append(f"Nom DNS : {dns_avant or 'aucun'}  →  {dns}")
             if genre:
                 lignes.append(f"Type : {actuel['type'] or 'aucun'}  →  {type_}")
             avis = ""
@@ -5536,6 +5733,8 @@ class Appli(tk.Tk):
                         "le redémarrer pour qu'elle lui en redonne une, peut-être différente.")
             if ip is not None:
                 lignes.append(f"Adresse IP réservée : {deja or 'aucune'}  →  {ip or 'aucune'}")
+            if dns and dns_avant:
+                avis += ("\n\n" if avis else "") + "ATTENTION : " + AVIS_DNS.format(dns_avant) + "."
             if not lignes:
                 self.log("  · la Livebox a déjà ces valeurs : rien à changer")
                 self.ui(self._lancer_noms_box)
@@ -5559,6 +5758,12 @@ class Appli(tk.Tk):
                                 and self.v_box["nom"].set(self.lu_box["nom"]))
                 except Exception as err:
                     echecs.append(f"Nom « {nom} » : {err}")
+            if dns:
+                try:
+                    box.nommer_dns(e["cle"], dns)
+                    self.log(f"  ✓ nom DNS : {dns} (vérifié)")
+                except Exception as err:
+                    echecs.append(f"Nom DNS « {dns} » : {err}")
             if genre:
                 try:
                     box.changer_type(e["cle"], genre)
@@ -5593,6 +5798,145 @@ class Appli(tk.Tk):
                     + ([suite] if suite else [])))
         finally:
             box.fermer()
+
+    MAX_SUPPRIMER = 20  # équipements par confirmation : la liste doit tenir à l'écran
+
+    def _supprimables(self):
+        """Sélection à supprimer de la box : seulement des équipements absents qui ne sont pas
+        des Shelly, sinon []."""
+        sel = self.liste.selection()
+        return list(sel) if all(c in self.autres and c in self.absent for c in sel) else []
+
+    def supprimer_box(self):
+        """Clic droit : efface de la Livebox des équipements absents et leur réservation."""
+        cles = self._supprimables()
+        if not cles:
+            messagebox.showinfo("Livebox", "Seuls les équipements absents, et qui ne sont pas des "
+                                           "Shelly, peuvent être supprimés de la Livebox.")
+            return
+        if len(cles) > self.MAX_SUPPRIMER:
+            messagebox.showinfo("Livebox", f"{self.MAX_SUPPRIMER} équipements au plus à la fois.")
+            return
+        mdp = self._secret_session(
+            "livebox", "Livebox", "Mot de passe administrateur de la Livebox, pour y supprimer "
+                                  "des équipements :", sans_redemander=True)
+        if mdp:
+            self._tache(self._supprimer_box, [dict(self.autres[c]) for c in cles],
+                        [self._texte_absence(self.absent[c]) for c in cles], mdp)
+
+    @staticmethod
+    def _refus_suppression(e, equip, baux):
+        """Pourquoi ne pas supprimer cet équipement, d'après la box relue ; "" si possible."""
+        x = next((x for x in equip if x["cle"] == e["cle"]), None)
+        if x is None:
+            return "la Livebox ne le connaît plus"
+        if x["actif"] is not False:
+            return "la Livebox le voit connecté"
+        ip = x["ip"] or baux.get(x["mac"]) or ""
+        if ip and mac_a_l_adresse(ip) == x["mac"]:
+            return f"il répond sur {ip}"
+        return ""
+
+    def _supprimer_box(self, choix, absences, mdp):
+        self.log(f"Livebox : suppression de {len(choix)} équipement(s)…")
+        box = self._connexion_box(mdp)
+        try:
+            def relire():
+                equip, baux = box.equipements(), box.baux_fixes()
+                if baux is None:
+                    raise ErreurShelly("réservations non lues dans la Livebox : rien n'est supprimé")
+                return equip, baux
+
+            equip, baux = relire()
+            gardes, retenus, lignes = [], [], []
+            for e, absence in zip(choix, absences):
+                qui, mac = e["nom"] or e["mac"], e["mac"]
+                refus = self._refus_suppression(e, equip, baux)
+                if refus:
+                    gardes.append(f"{qui} : {refus}")
+                    continue
+                retenus.append(e)
+                lignes.append(f"• {qui} — " + ", ".join(x for x in (
+                    mac_lisible(mac),
+                    fabricant(mac) or "fabricant inconnu",
+                    f"{baux[mac]} réservée" if baux.get(mac) else "",
+                    "absent depuis " + ("une durée inconnue" if absence == "?" else absence))
+                    if x))
+            for x in gardes:
+                self.log(f"  · gardé : {x}")
+            if not retenus:
+                self.prevenir("Livebox", "Rien n'est supprimé :\n\n" + "\n".join(gardes))
+                self.ui(self._lancer_noms_box)
+                return
+            if not self.demander(
+                    "Livebox", f"Supprimer de la Livebox ({len(retenus)}) :\n\n" + "\n".join(lignes)
+                    + ("\n\nGardés :\n" + "\n".join(gardes) if gardes else "")
+                    + "\n\nLeur nom, leur type et leur adresse réservée seront perdus. Un appareil "
+                      "seulement débranché réapparaîtra à sa prochaine connexion, sans ces "
+                      "réglages.\n\nSupprimer ?", "warning"):
+                self.log("  · annulé : rien n'est supprimé")
+                return
+            echecs, partis = [], set()
+            for e in retenus:
+                qui, mac, liberee = e["nom"] or e["mac"], e["mac"], ""
+                try:
+                    equip, baux = relire()  # il a pu revenir pendant la question
+                    refus = self._refus_suppression(e, equip, baux)
+                    if refus:
+                        raise ErreurShelly(refus)
+                    if baux.get(mac):
+                        box.liberer(mac)
+                        liberee = baux[mac]
+                    box.oublier(e["cle"])
+                    partis.add(e["cle"])
+                    self.log(f"  ✓ {qui} supprimé" + (
+                        f", réservation de {liberee} retirée" if liberee else "") + " (vérifié)")
+                except Exception as err:
+                    texte = f"{qui} : {err}"
+                    if liberee:  # toujours dans la box : sa réservation lui est rendue
+                        try:
+                            box.reserver(mac, liberee)
+                            texte += f" ; sa réservation ({liberee}) est remise"
+                        except Exception as err2:
+                            texte += (f" ; ATTENTION, sa réservation ({liberee}) est retirée et "
+                                      f"n'a pas pu être remise ({err2})")
+                    echecs.append(texte)
+                    self.log(f"  ✗ {texte}")
+
+            def retirer():
+                self.equip_box = [x for x in self.equip_box if x["cle"] not in partis]
+                self._montrer_autres()
+                self._lancer_noms_box()
+
+            self.ui(retirer)
+            if echecs:
+                self.prevenir("Livebox", "Non supprimés :\n\n" + "\n\n".join(echecs))
+        finally:
+            box.fermer()
+
+    def _preparer_copie(self, col):
+        """Dernière ligne du clic droit : « Copier DNS », « Copier IP »… selon la colonne
+        cliquée ; une ligne de texte par appareil sélectionné."""
+        def valeur(cle):
+            v = self.fw.get(cle, "") if col == "fw" else str(self.liste.set(cle, col))
+            return v.replace(" (réservée)", "").strip() if col == "ip" else v.strip()
+
+        choisis = set(self.liste.selection())
+        valeurs = [v for v in (valeur(c) for c in self.liste.get_children() if c in choisis) if v]
+
+        def copier():
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(valeurs))
+            self.log("· copié : " + ", ".join(valeurs))
+
+        texte = "Copier " + {"ip": "IP", "dns": "DNS", "etat": "genre de mot de passe"}.get(
+            col, self.titres[col])
+        if len(valeurs) > 1:
+            texte += f" ({len(valeurs)} appareils)"
+        elif valeurs:
+            texte += " : " + (valeurs[0] if len(valeurs[0]) <= 40 else valeurs[0][:39] + "…")
+        self.menu_liste.entryconfigure("end", label=texte, command=copier,
+                                       state="normal" if valeurs else "disabled")
 
     def _construire_menu(self):
         def si_libre(cmd):
@@ -5634,13 +5978,25 @@ class Appli(tk.Tk):
                 self.menu_liste.add_command(label=e[0], command=si_libre(e[1]))
                 noter(self.menu_liste, e[1])
 
+        self.menu_liste.add_separator()
+        self.menu_liste.add_command(label="Supprimer de la Livebox…",
+                                    command=si_libre(self.supprimer_box))
+        i_supprimer = self.menu_liste.index("end")
+        self.menu_liste.add_separator()
+        self.menu_liste.add_command(label="Copier")  # toujours la dernière : selon la colonne
+
         def clic_droit(ev):
             ligne = self.liste.identify_row(ev.y)
             if not ligne:
                 return
+            col = (self.liste.fige if ev.widget is not self.liste else
+                   self.liste.column(self.liste.identify_column(ev.x), "id"))
             if ligne not in self.liste.selection():
                 self.liste.selection_set(ligne)
             self.liste.focus(ligne)
+            self.menu_liste.entryconfigure(
+                i_supprimer, state="normal" if self._supprimables() else "disabled")
+            self._preparer_copie(col)
             self.menu_liste.tk_popup(ev.x_root, ev.y_root)
 
         self.liste.lier("<Button-3>", clic_droit)
@@ -5876,9 +6232,9 @@ class Appli(tk.Tk):
         piece = self.liste.set(cle, "piece") if existe else self.pieces.get(cle, "")
         self.fw[cle] = fw
         ap = self.liste.set(cle, "ap") if existe else ""
-        valeurs = (nom, modele, ip, ap, sortie, fw, allume, absent, seuil, signal, piece,
+        valeurs = (nom, modele, ip, self.dns.get(ip, ""), ap, sortie, fw, allume, absent, seuil, signal, piece,
                    etat or self._etat_mdp(cle, {**self.prises.get(cle, {}), **(infos or {})}),
-                   fabricant(self._mac_de(cle)), self._systeme_de(self._mac_de(cle)))
+                   mac_lisible(self._mac_de(cle)), fabricant(self._mac_de(cle)), self._systeme_de(self._mac_de(cle)))
         if cle in self.prises:
             self.liste.item(cle, values=valeurs)
         else:
@@ -5889,6 +6245,7 @@ class Appli(tk.Tk):
         self._afficher_fw(cle)
         self._afficher_ap([cle])
         self._filtrer([cle])
+        self._prevoir_dns()
         if self.autres:
             self._montrer_autres()  # il y figurait peut-être comme « autre équipement »
 
@@ -5938,6 +6295,56 @@ class Appli(tk.Tk):
                 for col, v in (("fabricant", fabricant(mac)), ("systeme", self._systeme_de(mac))):
                     if self.liste.set(cle, col) != v:
                         self.liste.set(cle, col, v)
+
+    # ---- colonne « Nom DNS » : nom de l'appareil pour le DNS de la box -------------
+    def _prevoir_dns(self, delai=800):
+        """Relit les noms DNS un peu plus tard : une seule fois pour toutes les lignes qu'un
+        scan ajoute à la suite."""
+        if self._dns_prevu:
+            self.after_cancel(self._dns_prevu)
+        self._dns_prevu = self.after(delai, self._lancer_dns)
+
+    def _ip_dns(self, cle):
+        """Adresse actuelle de la ligne ; "" si absent (elle a pu être donnée à un autre) ou
+        pas encore sur le réseau."""
+        if cle in self.autres:
+            return "" if cle in self.absent else self.autres[cle]["ip"]
+        p = self.prises.get(cle) or {}
+        return p.get("ip", "") if p.get("ssid") is None else ""
+
+    def _lancer_dns(self):
+        self._dns_prevu = None
+        if self._dns_en_cours:
+            self._prevoir_dns()
+            return
+        ips = sorted({self._ip_dns(c) for c in [*self.prises, *self.autres]} - {""})
+        if ips:
+            self._dns_en_cours = True
+            threading.Thread(target=self._lire_dns, args=(ips,), daemon=True).start()
+
+    def _lire_dns(self, ips):
+        try:
+            with ThreadPoolExecutor(8) as ex:
+                lus = dict(zip(ips, ex.map(nom_dns, ips)))
+            # pas de réponse : le nom d'avant est gardé
+            self.ui(lambda: (self.dns.update({k: v for k, v in lus.items() if v is not None}),
+                             self._afficher_dns()))
+        finally:
+            self._dns_en_cours = False
+
+    def _afficher_dns(self):
+        for cle in [*self.prises, *self.autres]:
+            # équipement de la box : même valeur que son formulaire, aussi quand il est absent
+            v = (self._dns_de(self.autres[cle]) if cle in self.autres
+                 else self.dns.get(self._ip_dns(cle), ""))
+            if self.liste.exists(cle) and self.liste.set(cle, "dns") != v:
+                self.liste.set(cle, "dns", v)
+        if self.cle_box in self.autres:
+            self._maj_panneau()  # le formulaire montre aussi ce nom
+        elif self._cle_dns:
+            self._maj_ligne_dns(self._cle_dns)
+        if self.v_filtre.get().strip():
+            self._filtrer()
 
     def _systeme_de(self, mac):
         """Système de l'appareil d'après la dernière lecture de la Livebox, "" si inconnu."""
@@ -5991,6 +6398,7 @@ class Appli(tk.Tk):
                            e["type"], "(MAC privée)" if mac_privee(e["mac"]) else "") if x),
                        "ap": self.ap_mac.get(e["mac"], "") if la else "",
                        "absent": self._texte_absence(absences[cle]),
+                       "mac": mac_lisible(e["mac"]),
                        "fabricant": fabricant(e["mac"]), "systeme": e.get("systeme", ""),
                        # signal vu par la box (ces appareils ne sont pas interrogés)
                        "signal": "" if not la else (
@@ -6003,6 +6411,8 @@ class Appli(tk.Tk):
                 if self.liste.set(cle, col) != v:
                     self.liste.set(cle, col, v)
         self.autres = voulus
+        self._afficher_dns()
+        self._prevoir_dns()
         self._filtrer()
         self._maj_voyant()
 
@@ -6069,9 +6479,16 @@ class Appli(tk.Tk):
         repeteurs = {e["mac"] for e in self.equip_box if e["genre"] in TYPES_REPETEUR}
         if not any(vue for _, vue in resultats):
             return  # personne ne répond : c'est le PC qui a perdu le réseau
+        actifs = {e["mac"] for e in self.equip_box if e["actif"]}
         for mac, vue in resultats:
-            if vue and vue != mac and vue in repeteurs:
-                continue  # un répéteur a répondu à sa place : on ne sait pas
+            if vue and vue != mac:
+                if mac in actifs:
+                    # ex. un Raspberry branché en câble et en Wi-Fi : sa carte filaire répond
+                    # aussi pour l'adresse de l'autre. On s'en tient à la box, qui le voit là
+                    self.presence.pop(mac, None)
+                    continue
+                if vue in repeteurs:
+                    continue  # un répéteur a répondu à sa place : on ne sait pas
             p = self.presence.setdefault(mac, {"vu": None, "rates": 0, "rate": None})
             if vue == mac:
                 p.update(vu=time.time(), rates=0)
@@ -6364,7 +6781,9 @@ class Appli(tk.Tk):
         ip = (self.prises.get(cle) or {}).get("ip", "")
         return any(texte in (x or "").casefold() for x in (
             self.liste.set(cle, "nom"), self.liste.set(cle, "modele"), self.liste.set(cle, "piece"),
-            self.liste.set(cle, "ap"), self.liste.set(cle, "fabricant"), self.noms_box.get(ip)))
+            self.liste.set(cle, "ap"), self.liste.set(cle, "fabricant"), self.liste.set(cle, "dns"),
+            self.liste.set(cle, "mac"), self.liste.set(cle, "mac").replace(":", ""),
+            self.noms_box.get(ip)))
 
     def _filtrer(self, cles=None):
         """Masque (détache) les lignes qui ne correspondent pas au filtre, remet les autres."""
@@ -7410,11 +7829,11 @@ class Appli(tk.Tk):
                     coffre_effacer("jeedom")
                 self.log(f"  ! pièces non lues dans Jeedom ({e})")
                 return
-            par_topic = {}  # préfixe des topics -> pièce
+            par_topic = {}  # préfixe des topics -> équipement
             for e in eqs:
-                topic = ((e.get("configuration") or {}).get("auto_add_topic") or "").strip()
+                topic = abonnement(e)
                 if topic.endswith("/#"):
-                    par_topic.setdefault(topic[:-2], objets.get(str(e.get("object_id")), ""))
+                    par_topic.setdefault(topic[:-2], resume_equipement(e, objets))
 
             def une(cible):
                 cle, p = cible
@@ -7423,21 +7842,121 @@ class Appli(tk.Tk):
                         self.prefixes[cle] = self._acces_mqtt(dict(p, cle=cle), r)["prefixe"]
                     except Exception:
                         return cle, None
-                return cle, par_topic.get(self.prefixes[cle], "")
+                return cle, par_topic.get(self.prefixes[cle], {})
 
             with ThreadPoolExecutor(8) as ex:
                 res = list(ex.map(une, cibles))
-            for cle, piece in res:
-                if piece is not None:
-                    self.pieces[cle] = piece or "—"
-            self.ui(lambda: ([self.liste.exists(c) and self.liste.set(c, "piece", self.pieces[c])
-                              for c, piece in res if piece is not None], self._filtrer()))
+            lus = {cle: e for cle, e in res if e is not None}
+
+            def montrer():
+                self.objets_jeedom = objets
+                self.choix_piece.configure(values=sorted(objets.values(), key=str.casefold))
+                for cle, e in lus.items():
+                    self._noter_jeedom(cle, e or None)
+                self._maj_jeedom()
+                self._filtrer()
+
+            self.ui(montrer)
             if bavard:
-                n = sum(1 for _, piece in res if piece)
+                n = sum(1 for e in lus.values() if e)
                 self.log(f"Pièces lues dans Jeedom : {n} appareil(s) sur {len(res)} ont un "
                          "équipement jMQTT (« — » : aucun)")
         finally:
             self._pieces_en_cours = False
+
+    def _noter_jeedom(self, cle, e):
+        """Équipement jMQTT lu (None : aucun) : retenu, et colonne « Pièce » à jour."""
+        self.equip_jeedom[cle] = e
+        self.pieces[cle] = (e or {}).get("jeedom_piece") or "—"
+        if self.liste.exists(cle):
+            self.liste.set(cle, "piece", self.pieces[cle])
+
+    # ---- nom, pièce, catégorie : lignes « Jeedom » du formulaire ----------------
+    def _cle_pour_jeedom(self, r, coches):
+        """Clé API pour les lignes « Jeedom » cochées ; False : ne pas continuer."""
+        r["jeedom_cle"] = None
+        if not coches & set(LIGNES_JEEDOM):
+            return True
+        r["jeedom_cle"] = self._secret_session(
+            "jeedom", "Jeedom", "Clé API générale de Jeedom\n(Réglages › Système › Configuration "
+                                "› API), pour les lignes « Jeedom » cochées :",
+            sans_redemander=True)
+        if not r["jeedom_cle"]:
+            self.log("· pas de clé API Jeedom : rien n'est envoyé (décoche les lignes « Jeedom » "
+                     "pour envoyer le reste)")
+            return False
+        return True
+
+    def _contexte_jeedom(self, cle_api):
+        """Équipements jMQTT et pièces, pour le récapitulatif (lecture seule)."""
+        try:
+            jd = JeedomLecture(cle_api)
+            return {"eqs": jd.appel("eqLogic::byType", type="jMQTT"),
+                    "objets": {str(o["id"]): o["name"] for o in jd.appel("jeeObject::all")}}
+        except Exception as e:
+            if "autoris" in str(e):
+                self.session["jeedom"] = ""
+                coffre_effacer("jeedom")
+            self.log(f"  ! Jeedom non lu ({e})")
+            return {"erreur": str(e)}
+
+    def _apercu_jeedom(self, prefixe, r, plusieurs, ctx):
+        """(envois, alertes, à écrire) des lignes « Jeedom » cochées, d'après l'équipement qui
+        écoute les topics de l'appareil. à écrire : {"id", "objets", "voulu"} ou None."""
+        if "erreur" in ctx:
+            return [], [f"Jeedom non lu ({ctx['erreur']}) : rien n'y sera changé"], None
+        trouves = [e for e in ctx["eqs"] if abonnement(e) == prefixe + "/#"]
+        if not trouves:
+            return [], [f"aucun équipement Jeedom n'écoute {prefixe}/# : rien à y changer. Coche "
+                        "« Ouvrir « Équipement Jeedom » après l'envoi » pour le créer avec ce nom "
+                        "et cette pièce"], None
+        alertes = []
+        if len(trouves) > 1:
+            alertes.append(f"plusieurs équipements Jeedom écoutent {prefixe}/# : "
+                           + ", ".join(f"{e['name']} (n° {e['id']})" for e in trouves)
+                           + " ; seul le premier est changé")
+        lu = resume_equipement(trouves[0], ctx["objets"])
+        envois, voulu = [], {}
+        for k, libelle in LIGNES_JEEDOM.items():
+            if k not in r["coches"] or (plusieurs and k == "jeedom_nom"):
+                continue
+            v = r[k]
+            if v == "":
+                alertes.append(f"{libelle} : rien de choisi, non envoyé")
+            elif v != lu[k]:
+                voulu[k] = v
+                envois.append((libelle, *(("oui" if x else "non") if isinstance(x, bool) else
+                                          x or "(aucune)" for x in (lu[k], v))))
+        return envois, alertes, {"id": lu["id"], "objets": ctx["objets"], "voulu": voulu}
+
+    def _envoyer_jeedom(self, cle, r):
+        """Écrit les lignes « Jeedom » gardées dans le récapitulatif, puis vérifie."""
+        a = r.get("jeedom_envoi") or {}
+        voulu = {k: v for k, v in (a.get("voulu") or {}).items() if LIGNES_JEEDOM[k] in r["choix"]}
+        if not voulu:
+            return
+        self.log(f"Jeedom, équipement n° {a['id']} :")
+        try:
+            e, perdues = regler_equipement(Jeedom(r["jeedom_cle"]), a["id"], voulu, a["objets"])
+        except Exception as err:
+            self.log(f"  ✗ {err}")
+            self.prevenir("Jeedom", f"Jeedom n'a pas fait ce changement :\n\n{err}")
+            return
+        for k, v in voulu.items():
+            montre = ("oui" if e[k] else "non") if isinstance(v, bool) else e[k] or "aucune"
+            self.log(f"  {'✓' if e[k] == v else '✗'} {LIGNES_JEEDOM[k]} : {montre}"
+                     + (" (vérifié)" if e[k] == v else f" (demandé : {v})"))
+        if perdues:
+            self.log("  ✗ disparu, à vérifier dans Jeedom : " + ", ".join(perdues))
+
+        def noter():
+            self._noter_jeedom(cle, e)
+            for k, v in voulu.items():  # envoyé : décoché, comme un appareil relu
+                if e[k] == v and self.v[k].get() == v:
+                    self.lignes[k].set(False)
+            self._maj_jeedom()
+
+        self.ui(noter)
 
     # ---- équipement jMQTT dans Jeedom -----------------------------------------
     @shelly_seulement
@@ -7450,7 +7969,9 @@ class Appli(tk.Tk):
                       "› API) :\n\nLaisse vide pour une "
                       "simple fiche à recopier à la main dans jMQTT, sans Jeedom.",
             sans_redemander=True)
-        self._tache(self._lire_jeedom, cle, p, self._formulaire(), (cle_api or "").strip())
+        r = self._formulaire()
+        r["coches"] = self._coches()
+        self._tache(self._lire_jeedom, cle, p, r, (cle_api or "").strip())
 
     def _appareil_jeedom(self, p, r):
         """Topics et sorties de l'appareil : lus sur lui, ou d'après le formulaire s'il est
@@ -7476,6 +7997,9 @@ class Appli(tk.Tk):
 
     def _lire_jeedom(self, cle, p, r, cle_api):
         a, canaux = self._appareil_jeedom(p, r)
+        # nom et pièce cochés dans le formulaire : proposés si l'équipement est à créer
+        a["nom_voulu"], a["piece_voulue"] = (
+            r[k] if k in r.get("coches", ()) else "" for k in ("jeedom_nom", "jeedom_piece"))
 
         def fiche():
             self.ui(lambda: self._fenetre_equipement(a, canaux, None, {}, [], [], None, None))
@@ -7548,11 +8072,12 @@ class Appli(tk.Tk):
         cb_eq = ttk.Combobox(haut, values=choix_eq, state="readonly", width=70)
         cb_eq.grid(row=1, column=1, columnspan=3, sticky="w")
         ttk.Label(haut, text="Nom :").grid(row=2, column=0, sticky="w")
-        v_nom = tk.StringVar(value=a["nom"])
+        v_nom = tk.StringVar(value=a.get("nom_voulu") or a["nom"])
         ttk.Entry(haut, textvariable=v_nom, width=30).grid(row=2, column=1, sticky="w")
         ttk.Label(haut, text="Objet parent :").grid(row=2, column=2, sticky="e", padx=(10, 2))
         noms_objets = sorted(objets.values(), key=str.casefold)
-        v_obj = tk.StringVar()
+        v_obj = tk.StringVar(value=a["piece_voulue"] if a.get("piece_voulue") in noms_objets
+                             else "")
         ttk.Combobox(haut, textvariable=v_obj, values=noms_objets, state="readonly",
                      width=22).grid(row=2, column=3, sticky="w")
         ttk.Label(haut, text="Broker :").grid(row=3, column=0, sticky="w", pady=4)
@@ -7916,7 +8441,7 @@ class Appli(tk.Tk):
             i = cb_eq.current()
             if i <= 0:
                 etat["eq"] = None
-                v_nom.set(a["nom"])
+                v_nom.set(a.get("nom_voulu") or a["nom"])
                 remplir()
                 return
             n, ident, _ = autres[i - 1]
@@ -9141,6 +9666,7 @@ class Appli(tk.Tk):
             self._origine_formulaire(f"lus sur {cfg['nom'] or p['ip']}", p.get("cle"),
                                      lue=True)
             self.donneur = (p.get("cle"), cfg["nom"] or p["ip"])
+            self._maj_jeedom()
 
         self.ui(remplir)
         self.log(f"Configuration de {cfg['nom'] or p['ip']} relue."
@@ -9160,7 +9686,8 @@ class Appli(tk.Tk):
 
     # ---- origine du formulaire (« donneur ») ---------------------------------
     # pas des valeurs lues sur l'appareil : les changer ne rend pas le formulaire « modifié »
-    NON_SUIVIS = ("memo_mdp", "mdp", "ancien_mdp", "mqtt_mdp", "wifi_mdp") + LIGNES_ACTIONS
+    NON_SUIVIS = ("memo_mdp", "mdp", "ancien_mdp", "mqtt_mdp", "wifi_mdp", *LIGNES_ACTIONS,
+                  *LIGNES_JEEDOM, "dns")
 
     def _suivre_formulaire(self):
         """Titre du formulaire : d'où viennent ses valeurs, et s'il a été modifié à la main."""
@@ -9170,12 +9697,52 @@ class Appli(tk.Tk):
                 var.trace_add("write", self._formulaire_modifie)
         # une valeur changée à la main est cochée d'office ; pas les mots de passe, souvent
         # tapés seulement pour se connecter (« ancien mot de passe » : c'est pour le changer)
-        for ligne, champs in LIGNES_VALEURS.items():
+        for ligne, champs in (*LIGNES_VALEURS.items(), *((k, (k,)) for k in (*LIGNES_JEEDOM, "dns"))):
             for k in champs:
                 if k not in ("mdp", "mqtt_mdp", "wifi_mdp"):
                     self.v[k].trace_add("write", lambda *_, x=ligne: (
                         None if self._calme else self.lignes[x].set(True)))
+        self.v["nom"].trace_add("write", self._maj_jeedom)
+        self.lignes["nom"].trace_add("write", self._maj_jeedom)
         self._maj_titre_formulaire()
+
+    def _maj_jeedom(self, *_):
+        """Lignes « Jeedom » non cochées : valeurs de l'appareil sélectionné. Nom proposé : celui
+        du Shelly (le nouveau si « Nom » est coché), même si l'équipement en a un autre."""
+        sel = self.liste.selection()
+        cle = sel[0] if len(sel) == 1 and sel[0] in self.prises else None
+        self._maj_ligne_dns(cle)
+        e = self.equip_jeedom.get(cle) or {}
+        nom = "" if cle is None else (
+            self.v["nom"].get().strip() if self.lignes["nom"].get() else "") or self.liste.set(
+            cle, "nom")
+        defaut = {"jeedom_nom": nom, "jeedom_piece": e.get("jeedom_piece", ""),
+                  "jeedom_categorie": e.get("jeedom_categorie", ""),
+                  "jeedom_visible": e.get("jeedom_visible", True)}
+        # nom coché sans avoir été retouché : il suit aussi
+        suit = self.v["jeedom_nom"].get() == self._nom_jeedom
+        self._nom_jeedom = nom
+        for k, v in defaut.items():
+            if (not self.lignes[k].get() or (k == "jeedom_nom" and suit)) and self.v[k].get() != v:
+                self._sans_suivi(lambda k=k, v=v: self.v[k].set(v))
+        self.aide_jeedom.configure(text=(
+            "" if cle is None and not sel else
+            "Plusieurs appareils : le nom reste celui de chacun" if cle is None else
+            f"dans Jeedom : « {e['jeedom_nom']} » (n° {e['id']}), pièce "
+            f"{e['jeedom_piece'] or 'aucune'}" if e else
+            "pas encore d'équipement dans Jeedom : coche la ligne ci-dessous pour le créer avec "
+            "ce nom et cette pièce" if cle in self.equip_jeedom else
+            "équipement pas encore lu dans Jeedom (menu « Lire les pièces dans Jeedom »)"))
+
+    def _maj_ligne_dns(self, cle):
+        """Ligne « Nom DNS » : celui de l'appareil sélectionné. Propre à un seul appareil : une
+        saisie ne passe jamais au suivant."""
+        if cle != self._cle_dns:
+            self._cle_dns = cle
+            self.lignes["dns"].set(False)
+        v = self.dns.get(self._ip_dns(cle), "") if cle else ""
+        if not self.lignes["dns"].get() and self.v["dns"].get() != v:
+            self._sans_suivi(lambda: self.v["dns"].set(v))
 
     def _formulaire_modifie(self, *_):
         if self._calme or self.modifie:
@@ -9210,6 +9777,7 @@ class Appli(tk.Tk):
         avertit que les valeurs ne sont pas les siennes."""
         self._maj_titre_formulaire()
         self._cases_appareil_neuf()
+        self._maj_jeedom()
         if self._relecture:
             self.after_cancel(self._relecture)
             self._relecture = None
@@ -10472,6 +11040,22 @@ class Appli(tk.Tk):
             self.restauration = None
             self._maj_envoi()
             self.log("Restauration de la sauvegarde, puis du formulaire.")
+        if neuve:
+            if coches & set(LIGNES_JEEDOM):
+                self.log("· appareil neuf, pas encore dans Jeedom : son nom et sa pièce seront "
+                         "proposés par « Équipement Jeedom »")
+        elif not self._cle_pour_jeedom(r, coches):
+            return
+        r["dns_mdp"] = None
+        if "dns" in coches and r["dns"]:
+            r["dns"] = nom_dns_valide(r["dns"])
+            if not r["dns"]:
+                messagebox.showwarning("Shelly", DNS_INVALIDE)
+                return
+            if neuve:  # installé : demandé à « Envoyer »
+                r["dns_mdp"] = self._secret_session(
+                    "livebox", "Livebox", "Mot de passe administrateur de la Livebox, pour y "
+                                          "mettre le nom DNS :", sans_redemander=True)
         r["livebox_mdp"] = None
         if r["nom_livebox"] and neuve and r["nom"] and "nom" in coches:  # installé : demandé à « Envoyer »
             r["livebox_mdp"] = self._secret_session(
@@ -10508,6 +11092,8 @@ class Appli(tk.Tk):
             return
         if "jeedom" in coches:
             self.log("· « Équipement Jeedom » : un seul appareil à la fois, ignoré")
+        if "dns" in coches:
+            self.log("· « Nom DNS » : un seul appareil à la fois, ignoré")
         try:
             r["roam_dbm"] = lire_seuil(r.get("roam")) if "roam" in coches else None
             r["auto_off_s"] = (lire_secondes(r.get("auto_off")) if "auto_off" in coches
@@ -10529,6 +11115,8 @@ class Appli(tk.Tk):
             r["modele"] = self._modele_coche(plusieurs=True)
         except ValueError as e:
             messagebox.showwarning("Shelly", str(e))
+            return
+        if not self._cle_pour_jeedom(r, coches):
             return
         r["sauvegarde"] = None
         r["livebox_mdp"] = None
@@ -10564,7 +11152,7 @@ class Appli(tk.Tk):
     # réglages propres à chaque appareil : jamais recopiés d'un appareil sur plusieurs
     PROPRES = {"nom", "mqtt_prefixe", "mdp"}
 
-    def _apercu_un(self, cle, p, r, plusieurs):
+    def _apercu_un(self, cle, p, r, plusieurs, jeedom=None):
         """« Envoyer vers » à blanc pour un appareil : lit l'appareil, calcule ce qui serait
         envoyé (et quel envoi correspond à quelle ligne), sans rien envoyer."""
         lignes, carte, attente = [], {}, []
@@ -10639,6 +11227,24 @@ class Appli(tk.Tk):
         nom_box = r["nom"] or actuel.get("nom") or ""
         if r.get("nom_livebox") and nom_box and nom_box != self.noms_box.get(p["ip"]):
             envois.append((LIB_LIVEBOX, self.noms_box.get(p["ip"], ""), nom_box))
+        if "dns" in r["coches"] and not plusieurs:
+            avant = self.dns.get(p["ip"], "")
+            pris = self._dns_pris(r["dns"], p["ip"]) if r["dns"] and r["dns"] != avant else ""
+            if not r["dns"]:
+                alertes.append(("nom DNS vide : non envoyé", None))
+            elif pris:
+                alertes.append((f"le nom DNS « {r['dns']} » est déjà pris ({pris}) : non envoyé",
+                                None))
+            elif r["dns"] != avant:
+                envois.append((LIB_DNS, avant, r["dns"]))
+                if avant:
+                    alertes.append((AVIS_DNS.format(avant), LIB_DNS))
+        if jeedom is not None:
+            plus, avis, r["jeedom_envoi"] = self._apercu_jeedom(
+                "" if "erreur" in jeedom else self._acces_mqtt(p, r)["prefixe"], r, plusieurs,
+                jeedom)
+            envois += plus
+            alertes += [(x, None) for x in avis]
         if r.get("jeedom") and not plusieurs:
             envois.append((LIB_JEEDOM, "", "fenêtre ouverte après l'envoi"))
         return {"cle": cle, "p": p, "r": r, "nom": nom_cible, "envois": envois,
@@ -10672,9 +11278,10 @@ class Appli(tk.Tk):
         """Répétition à blanc sur chaque appareil choisi, puis un seul récapitulatif."""
         plusieurs = len(cibles) > 1
         aperçus, echecs = [], []
+        jeedom = self._contexte_jeedom(r["jeedom_cle"]) if r.get("jeedom_cle") else None
         for cle, p in cibles:
             try:
-                a = self._apercu_un(cle, p, r, plusieurs)
+                a = self._apercu_un(cle, p, r, plusieurs, jeedom)
                 aperçus.append(a)
                 self.log(f"Aperçu pour {a['nom']} : {a['nb']} envoi(s) prévu(s), rien "
                          "d'envoyé pour l'instant")
@@ -10792,7 +11399,8 @@ class Appli(tk.Tk):
 
             arbre.bind("<Button-1>", clic, add="+")
         else:
-            ttk.Label(f, text="Rien à envoyer : tout est déjà en place.",
+            ttk.Label(f, text="Rien à envoyer" + (
+                "." if any(a["alertes"] for a in aperçus) else " : tout est déjà en place."),
                       font=("Segoe UI", 10)).pack(anchor="w", pady=(8, 2))
         if sans_rien and plusieurs:
             ttk.Label(f, text="Déjà en place, rien à changer : " + ", ".join(sans_rien),
@@ -10839,7 +11447,7 @@ class Appli(tk.Tk):
                 return
             w.destroy()
             travaux, mdp_box = [], None
-            if any(v and reglages[lib] and lib == LIB_LIVEBOX for (lib, _), v in coches.items()):
+            if any(v and reglages[lib] and lib in (LIB_LIVEBOX, LIB_DNS) for (lib, _), v in coches.items()):
                 mdp_box = self._secret_session(
                     "livebox", "Livebox", "Mot de passe administrateur de la Livebox, pour y "
                                           "mettre le nom de l'appareil :",
@@ -10851,6 +11459,7 @@ class Appli(tk.Tk):
                     continue
                 r_ = dict(a["r"], carte=a["carte"], choix=choix,
                           livebox_mdp=mdp_box if LIB_LIVEBOX in choix else None,
+                          dns_mdp=mdp_box if LIB_DNS in choix else None,
                           maj=a["r"]["maj"] and "firmware" in choix,
                           sans_mdp=a["r"].get("sans_mdp")
                           or "mot de passe de l'appareil" not in choix)
@@ -10869,7 +11478,10 @@ class Appli(tk.Tk):
             if len(travaux) > 1:
                 self.log(f"— {i + 1}/{len(travaux)}")
             try:
-                self._configurer_existante(cle, p, r)
+                if not r["choix"] <= {*LIGNES_JEEDOM.values(), LIB_DNS}:
+                    self._configurer_existante(cle, p, r)
+                self._envoyer_dns(p["ip"], r, self._mac_de(cle))
+                self._envoyer_jeedom(cle, r)
                 if LIB_JEEDOM in r["choix"]:
                     self._jeedom_apres(p["ip"])
             except Exception as e:
@@ -10965,6 +11577,7 @@ class Appli(tk.Tk):
             return
         mise_a_jour_ou_redemarrage(Shelly(ip, r["mdp"]), redemarrer, r["maj"], self.log)
         self._nommer_dans_livebox(ip, r["nom"], r)
+        self._envoyer_dns(ip, r)
         self.log(f"Terminé pour {r['nom'] or info['id']} : {ip}")
         self._sauvegarder_plus_tard(ip, [r["mdp"], ""])
         if r.get("jeedom"):
@@ -11023,6 +11636,7 @@ class Appli(tk.Tk):
             return
         self.log(f"  ✓ connecté à {r['wifi_ssid']}, adresse IP : {ip}")
         self._nommer_dans_livebox(ip, r["nom"], r)
+        self._envoyer_dns(ip, r)
         d = lire_shelly(ip, 3)
         nouvelle, *_ , infos = decrire(ip, d)
 
@@ -11097,6 +11711,54 @@ class Appli(tk.Tk):
             self._sauvegarder_plus_tard(p["ip"], [r["mdp"], self._mdp_de(p, r),
                                                   self._mdp_de(p, dict(r, ancien_mdp=""))])
 
+    @staticmethod
+    def _trouver_dans_box(box, mac, ip):
+        """(équipements de la box, celui de cet appareil ou None) ; un appareil neuf met un
+        moment à y apparaître."""
+        for essai in range(6):
+            if essai:
+                time.sleep(10)
+            equip = box.equipements()
+            e = (next((x for x in equip if mac and x["mac"] == mac), None)
+                 or next((x for x in equip if x["ip"] == ip), None))
+            if e:
+                return equip, e
+        return equip, None
+
+    def _envoyer_dns(self, ip, r, mac=""):
+        """Écrit dans la Livebox le nom DNS d'un Shelly (ligne « Nom DNS »), puis vérifie."""
+        if not r.get("dns_mdp"):
+            if LIB_DNS in (r.get("choix") or ()):
+                self.log("  · nom DNS non envoyé : pas de mot de passe de la Livebox")
+            return
+        dns, box = r["dns"], None
+        try:
+            if not mac:
+                try:
+                    mac = (lire_shelly(ip, 3).get("mac") or "").replace(":", "").upper()
+                except Exception:
+                    mac = ""
+            box = self._connexion_box(r["dns_mdp"])
+            equip, e = self._trouver_dans_box(box, mac, ip)
+            if not e:
+                raise ErreurShelly("appareil pas encore connu de la Livebox : recommence un peu "
+                                   "plus tard")
+            if e["dns"] != dns:
+                pris = self._dns_pris(dns, e["ip"], equip, e["cle"])
+                if pris:
+                    raise ErreurShelly(f"déjà pris ({pris})")
+                box.nommer_dns(e["cle"], dns)
+            self.log(f"  ✓ Livebox, nom DNS : {dns} (vérifié)")
+            self.ui(lambda: self.lignes["dns"].set(False))
+        except Exception as err:
+            self.log(f"  ✗ nom DNS « {dns} » non mis dans la Livebox : {err}")
+            self.prevenir("Livebox", f"Nom DNS « {dns} » non mis dans la Livebox :\n\n{err}")
+        finally:
+            if box:
+                box.fermer()
+            self.ui(self._lancer_noms_box)
+            self.ui(self._prevoir_dns)
+
     def _nommer_dans_livebox(self, ip, nom, r):
         """Met le nom de l'appareil dans la liste des équipements de la Livebox."""
         if not (r.get("livebox_mdp") and nom):
@@ -11108,13 +11770,7 @@ class Appli(tk.Tk):
         box, e = None, None
         try:
             box = self._connexion_box(r["livebox_mdp"])
-            for essai in range(6):  # un appareil neuf met un moment à apparaître dans la box
-                equip = box.equipements()
-                e = (next((x for x in equip if mac and x["mac"] == mac), None)
-                     or next((x for x in equip if x["ip"] == ip), None))
-                if e:
-                    break
-                time.sleep(10)
+            _, e = self._trouver_dans_box(box, mac, ip)
             if not e:
                 self.log("  ! Livebox : appareil pas encore connu de la box ; utilise « Livebox… » "
                          "un peu plus tard")
