@@ -5349,6 +5349,7 @@ class Appli(tk.Tk):
         f.pack(fill="x", pady=(4, 0))
         self.corps_box = ttk.Frame(f)
         self.corps_box.columnconfigure(0, minsize=180)
+        self.corps_box.columnconfigure(1, minsize=234)  # adresse et bouton côte à côte
         self.v_box, self.coches_box, self.champs_box = {}, {}, {}
         for n, (k, texte) in enumerate(self.LIGNES_BOX):
             self.v_box[k], self.coches_box[k] = tk.StringVar(), tk.BooleanVar(value=False)
@@ -5360,21 +5361,22 @@ class Appli(tk.Tk):
                 e.bind("<MouseWheel>", lambda _: "break")  # la molette changerait la valeur
             else:
                 e = ttk.Entry(self.corps_box, textvariable=self.v_box[k],
-                              width=32 if k == "nom" else 16)
+                              width=32 if k == "nom" else 15)
             self.champs_box[k] = e
             e.grid(row=n, column=1, sticky="w", padx=(6, 0), pady=1)
             e.bind("<Return>", lambda _: None if self.occupe else self.configurer())
             # une valeur changée coche sa ligne ; revenue à celle d'avant, elle la décoche
             self.v_box[k].trace_add("write", lambda *_, k=k: self.coches_box[k].set(
-                self.v_box[k].get().strip() != self.lu_box.get(k, "")))
+                self.v_box[k].get().strip() != self.depart_box.get(k, "")))
             self.coches_box[k].trace_add("write", lambda *_: self._maj_envoi())
         n = [k for k, _ in self.LIGNES_BOX].index("reservee")
         self.bt_ip_box = ttk.Button(
-            self.corps_box, text="Son adresse actuelle",
+            self.corps_box, text="Mettre l'actuelle",  # avec l'adresse : _maj_panneau
             command=lambda: self.v_box["reservee"].set(self.autres[self.cle_box]["ip"]))
         self.bt_ip_box.grid(row=n, column=1, sticky="e", padx=(6, 0), pady=1)
         self.aide_box = ttk.Label(f, foreground="gray", wraplength=400)
         self.cle_box, self.lu_box = None, {}  # équipement montré, valeurs lues dans la box
+        self.depart_box = {}  # valeurs inscrites au départ : sans réservation, l'adresse actuelle
 
     def _maj_panneau(self):
         """Formulaire de droite selon la sélection. Celui des Shelly n'est que caché : ses
@@ -5405,25 +5407,35 @@ class Appli(tk.Tk):
             return
         e = self.autres[autres[0]]
         lu = {k: e.get(k) or "" for k in self.v_box}
-        if self.cle_box != autres[0] or lu != self.lu_box:  # autre ligne, ou box relue
+        depart = dict(lu, reservee=lu["reservee"] or e["ip"] or "")
+        if (self.cle_box != autres[0] or lu != self.lu_box  # autre ligne, ou box relue
+                or depart != self.depart_box):
             garder = {k for k in lu if self.cle_box == autres[0] and self.coches_box[k].get()
                       and lu[k] == self.lu_box.get(k)}  # en cours de saisie
-            self.cle_box, self.lu_box = autres[0], lu
+            self.cle_box, self.lu_box, self.depart_box = autres[0], lu, depart
             for k in lu:
                 if k not in garder:
-                    self.v_box[k].set(lu[k])
+                    self.v_box[k].set(depart[k])
                     self.coches_box[k].set(False)
         self.titre_box.configure(text=f"Réglages à envoyer — {e['nom'] or 'sans nom'}")
         self.corps_box.pack(fill="x", anchor="w")
-        self.bt_ip_box.state(["!disabled" if e["ip"] else "disabled"])
+        # bouton utile seulement si la réservation n'est pas l'adresse actuelle
+        if e["ip"] and lu["reservee"] and lu["reservee"] != e["ip"]:
+            self.bt_ip_box.configure(text=f"Mettre {e['ip']}")
+            self.bt_ip_box.grid()
+        else:
+            self.bt_ip_box.grid_remove()
         types = {t for g, t in TYPES_BOX.items() if g not in TYPES_REPETEUR}
         self.champs_box["type"].configure(
             values=sorted(types | ({e["type"]} - {""}), key=str.casefold),
             state="disabled" if e["genre"] in TYPES_REPETEUR else "readonly")
         self.aide_box.configure(text=(
-            f"Adresse actuelle : {e['ip'] or 'aucune (absent)'}. Adresse réservée : la Livebox lui "
-            "donnera toujours celle-là ; vide = pas de réservation. Si elle est déjà prise, rien "
-            "n'est envoyé et une adresse libre est proposée.\n"
+            f"Adresse actuelle : {e['ip'] or 'aucune (absent)'}. "
+            + (f"Adresse réservée : {lu['reservee']} ; champ vidé = réservation retirée. "
+               if lu["reservee"] else
+               "Pas de réservation : coche la case pour que la Livebox lui donne toujours "
+               "l'adresse inscrite. ")
+            + "Si elle est déjà prise, rien n'est envoyé et une adresse libre est proposée.\n"
             "Ces réglages sont faits dans la box : l'équipement lui-même ne reçoit rien."))
         self.aide_box.pack(anchor="w", pady=(4, 0))
 
@@ -5440,6 +5452,12 @@ class Appli(tk.Tk):
             return
         if voulu.get("type") == "":
             messagebox.showinfo("Livebox", "Choisis d'abord le type dans la liste.")
+            return
+        if voulu == {"reservee": ""} and not e.get("reservee"):
+            messagebox.showinfo("Livebox", "Aucune adresse à réserver : le champ est vide. Tape "
+                                           "l'adresse voulue" + (
+                                               f" (adresse actuelle : {e['ip']})."
+                                               if e["ip"] else "."))
             return
         if all(v == (e.get(k) or "") for k, v in voulu.items()):
             messagebox.showinfo("Livebox", "Les réglages cochés ont déjà ces valeurs : rien à "
@@ -5502,7 +5520,7 @@ class Appli(tk.Tk):
                                          if libre else "Aucune adresse libre trouvée : revenir à "
                                                        "la valeur d'avant ?")):
                         self.ui(lambda: self.cle_box == cle and self.v_box["reservee"].set(
-                            libre or self.lu_box["reservee"]))
+                            libre or self.depart_box["reservee"]))
                     return
                 if ip != actuel["ip"]:
                     avis = (f"Son adresse actuelle est {actuel['ip'] or 'inconnue'} : il FAUDRA "
