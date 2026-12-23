@@ -4803,7 +4803,7 @@ class Appli(tk.Tk):
         selection_clavier(self.liste)
         self.titres = dict(zip(cols, ("Nom", "Modèle", "Adresse IP", "Point d'accès", "Sortie",
                                       "Firmware", "Allumé depuis", "Absent depuis",
-                                      "Seuil Wi-Fi", "Signal", "Pièce", "État", "Fabricant",
+                                      "Seuil Wi-Fi", "Signal", "Pièce", "Mot de passe", "Fabricant",
                                       "Système")))
         self.tri = None  # (colonne, décroissant) : clic sur un titre de colonne
         for c in cols:
@@ -4811,6 +4811,9 @@ class Appli(tk.Tk):
         self.liste.tag_configure("maj", foreground="#c0392b")  # mise à jour disponible
         self.liste.tag_configure("box", foreground="#808080")  # autre équipement de la Livebox
         self.fw = {}  # iid -> version du firmware installée
+        # iid -> suite d'une mise à jour, montrée dans la colonne « Firmware » : "→ version…"
+        # (en cours), "✓" (faite), "✗" (échec) ou "?" (pas confirmée) ; effacée par un scan
+        self.suivi_fw = {}
         self.allume = {}  # iid -> secondes depuis le dernier démarrage
         self.absent = {}  # iid -> secondes d'absence (inf : durée inconnue) ; absent du dict : là
         self.shelly_vus = {}  # iid -> dernière réponse d'un Shelly (time.time())
@@ -5874,7 +5877,8 @@ class Appli(tk.Tk):
         self.fw[cle] = fw
         ap = self.liste.set(cle, "ap") if existe else ""
         valeurs = (nom, modele, ip, ap, sortie, fw, allume, absent, seuil, signal, piece,
-                   etat, fabricant(self._mac_de(cle)), self._systeme_de(self._mac_de(cle)))
+                   etat or self._etat_mdp(cle, {**self.prises.get(cle, {}), **(infos or {})}),
+                   fabricant(self._mac_de(cle)), self._systeme_de(self._mac_de(cle)))
         if cle in self.prises:
             self.liste.item(cle, values=valeurs)
         else:
@@ -6348,7 +6352,7 @@ class Appli(tk.Tk):
         if col in ("seuil", "signal"):
             return int(v.split()[0]) if v[:1] == "-" else -999
         if col == "fw":
-            v = v.replace("▲", "").strip()
+            v = self.fw.get(iid, "")
             return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.-]", v)[:3])
         return v.strip().casefold()
 
@@ -6459,7 +6463,7 @@ class Appli(tk.Tk):
                             cle, "seuil", f"{s_} dBm" if s_ is not None else DESACTIVE))
                     except Exception:
                         pass
-                acces = "ok"
+                acces = "commun" if mdp == commun else "propre"
             except ErreurShelly as e:
                 texte = "mot de passe ?" if "mot de passe" in str(e).lower() else "?"
                 acces = "refusé" if texte == "mot de passe ?" else None
@@ -6617,27 +6621,25 @@ class Appli(tk.Tk):
     def _sonder_un(self, cle, p, mdp):
         try:
             canaux, maj, allume = etat_appareil(p, mdp)
-            self.ui(lambda: self._maj_sortie(cle, texte_sorties(canaux), canaux, maj,
-                                             allume=allume, acces="ok"))
+            self.ui(lambda: self._maj_sortie(
+                cle, texte_sorties(canaux), canaux, maj, allume=allume,
+                acces="commun" if mdp == self.v["mdp"].get() else "propre"))
         except Exception:
             pass
 
-    # État affiché selon le mot de passe ; les autres états (vérifié : problème, mise à jour…) restent
-    ETATS_MDP = ("", "protégée", "ajoutée", "sans mot de passe", "mdp commun", "mdp propre",
-                 "mdp refusé", "configuré", "vérifié : OK")
+    def _etat_mdp(self, cle, p, acces=None):
+        """Colonne « Mot de passe » : « commun », « propre », « refusé », « aucun », ou « ? »
+        tant qu'aucun n'a été essayé. acces : résultat d'un essai, sinon celui d'avant."""
+        if acces != "refusé" and not p.get("auth"):
+            return "aucun"
+        avant = self.liste.set(cle, "etat") if self.liste.exists(cle) else ""
+        return acces or (avant if avant in ("commun", "propre", "refusé") else "?")
 
     def _maj_sortie(self, cle, texte, canaux, maj=None, nom=None, allume=None, acces=None):
         if not self.liste.exists(cle):
             return
-        if acces and self.liste.set(cle, "etat") in self.ETATS_MDP:
-            p = self.prises.get(cle) or {}
-            if acces == "refusé":
-                etat = "mdp refusé"
-            elif not p.get("auth"):
-                etat = "sans mot de passe"
-            else:
-                etat = "mdp propre" if cle in self.mdp_propres else "mdp commun"
-            self.liste.set(cle, "etat", etat)
+        if acces:
+            self.liste.set(cle, "etat", self._etat_mdp(cle, self.prises.get(cle) or {}, acces))
         self.liste.set(cle, "sortie", texte)
         self._absence_shelly(cle, texte != "injoignable")
         self.allume[cle] = allume
@@ -6651,10 +6653,16 @@ class Appli(tk.Tk):
         self._maj_voyant()
 
     def _afficher_fw(self, cle):
-        """Firmware en rouge, avec ▲, quand une version plus récente existe."""
+        """Firmware en rouge, avec ▲, quand une version plus récente existe ; suivi de ✓, ✗ ou ?
+        après une mise à jour. Pendant celle-ci : la version en cours d'installation."""
         if not self.liste.exists(cle):
             return
-        fw = self.fw.get(cle, "")
+        fw, suivi = self.fw.get(cle, ""), self.suivi_fw.get(cle, "")
+        if suivi.startswith("→"):
+            self.liste.set(cle, "fw", suivi)
+            self.liste.item(cle, tags=())
+            return
+        fw = f"{fw} {suivi}".strip()
         if self.maj_dispo.get(cle):
             self.liste.set(cle, "fw", f"▲ {fw}")
             self.liste.item(cle, tags=("maj",))
@@ -7143,7 +7151,7 @@ class Appli(tk.Tk):
                           "jusqu'à la fermeture du programme. Rien n'est changé sur "
                           "l'appareil. À la prochaine ouverture, le programme essaiera le "
                           "mot de passe commun : si l'appareil a toujours son propre mot de "
-                          "passe, il sera « mdp refusé » jusqu'à ce que tu le redonnes "
+                          "passe, il sera « refusé » jusqu'à ce que tu le redonnes "
                           "(Mot de passe des appareils sélectionnés… › « Indiquer au "
                           "programme leur mot de passe actuel »).", default="no"):
             return
@@ -7254,7 +7262,7 @@ class Appli(tk.Tk):
             return
         for n in noms:
             self.ui(lambda n=n: self._mettre_prise("wifi:" + n, IP_USINE, ssid=n, nom=n,
-                                                   modele=n.split("-")[0], etat="neuf (Wi-Fi)"))
+                                                   modele=n.split("-")[0], etat="aucun (neuf)"))
         self.log(f"{len(noms)} appareil(s) neuf(s) : " + ", ".join(noms))
 
     def chercher_reseau(self):
@@ -7319,10 +7327,11 @@ class Appli(tk.Tk):
         self.ap_mac, self.ap_bssid = macs, bssids
         self._afficher_ap()
 
-    def _ajouter_ligne(self, ip, d, etat=None):
+    def _ajouter_ligne(self, ip, d):
         cle, nom, modele, fw, infos = decrire(ip, d)
+        if cle not in self.en_maj:
+            self.suivi_fw.pop(cle, None)
         self._mettre_prise(cle, ip, nom=nom or self.noms_gen1.get(cle, ""), modele=modele, fw=fw,
-                           etat=etat or ("protégée" if infos["auth"] else "sans mot de passe"),
                            infos=infos)
 
     def _secret_session(self, genre, titre, texte, parent=None, sans_redemander=False,
@@ -9089,7 +9098,7 @@ class Appli(tk.Tk):
         if not isinstance(d, dict) or "mac" not in d or not ("gen" in d or "type" in d):
             self.log(f"✗ {ip} : cet appareil répond, mais ce n'est pas une Shelly.")
             return
-        self.ui(lambda: self._ajouter_ligne(ip, d, etat="ajoutée"))
+        self.ui(lambda: self._ajouter_ligne(ip, d))
         self.log(f"Appareil {d.get('id') or d.get('mac')} ajouté ({ip}).")
 
     # ---- lecture ---------------------------------------------------------
@@ -9429,10 +9438,10 @@ class Appli(tk.Tk):
         if not lancees:
             return []
         # L'attente se fait en arrière-plan : les boutons restent utilisables
-        for cle, *_ in lancees:
+        for cle, _, _, cible in lancees:
             self.en_maj.add(cle)
-            self.ui(lambda c=cle: self.liste.exists(c) and self.liste.set(c, "etat",
-                                                                          "mise à jour…"))
+            self.suivi_fw[cle] = f"→ {version_courte(cible)}…"
+            self.ui(lambda c=cle: self._afficher_fw(c))
         self.log("  Attente du redémarrage en arrière-plan (1 à 3 min) : tu peux continuer.")
         cles = [x[0] for x in lancees]
         threading.Thread(target=self._suivre_maj, args=(lancees, mdps), daemon=True).start()
@@ -9442,9 +9451,10 @@ class Appli(tk.Tk):
         debut, fin = time.time(), time.time() + 360
         vu_en_cours, forcees = set(), set()
 
-        def terminer(cle, etat):
+        def terminer(cle, suivi):
             self.en_maj.discard(cle)
-            self.ui(lambda: self.liste.exists(cle) and self.liste.set(cle, "etat", etat))
+            self.suivi_fw[cle] = suivi
+            self.ui(lambda: self._afficher_fw(cle))
 
         while lancees and time.time() < fin:
             time.sleep(5)
@@ -9460,8 +9470,7 @@ class Appli(tk.Tk):
                     self.log(f"✓ {nom} : firmware {version_courte(ver)} installé")
                     self.maj_dispo[cle] = None
                     self.fw[cle] = version_courte(ver)
-                    self.ui(lambda c=cle: self._afficher_fw(c))
-                    terminer(cle, "mis à jour")
+                    terminer(cle, "✓")
                     lancees.remove(item)
                 elif d.get("gen", 1) == 1:
                     # Gen1 : l'appareil dit lui-même s'il est en train de se mettre à jour
@@ -9485,12 +9494,12 @@ class Appli(tk.Tk):
                                 continue
                         self.log(f"✗ {nom} : la mise à jour a échoué, il est resté en "
                                  f"{version_courte(ver)}.")
-                        terminer(cle, "échec mise à jour")
+                        terminer(cle, "✗")
                         lancees.remove(item)
         for cle, ip, nom, cible in lancees:
             self.log(f"! {nom} : pas encore en {version_courte(cible)} après 5 min. Relance "
                      "« Scan du réseau » un peu plus tard pour voir sa version.")
-            terminer(cle, "à vérifier")
+            terminer(cle, "?")
 
     # ---- vérification ----------------------------------------------------
     # ---- diagnostic (lectures seulement) -------------------------------------
@@ -11021,7 +11030,7 @@ class Appli(tk.Tk):
             if self.liste.exists(cle):
                 self.liste.delete(cle)
             self.prises.pop(cle, None)
-            self._ajouter_ligne(ip, d, etat="configuré")
+            self._ajouter_ligne(ip, d)
 
         self.ui(remplacer)
         self._sauvegarder_plus_tard(ip, [r["mdp"], ""])
@@ -11054,6 +11063,8 @@ class Appli(tk.Tk):
             definir_mdp_gen1(dev1, r["mdp"])
             self.log("  ✓ mot de passe défini (utilisateur admin)")
             self._oublier_mdp_propre(cle)
+            if cle in self.prises:
+                self.prises[cle]["auth"] = True  # la colonne « Mot de passe » suit
         if wifi_change:
             self.log("  ! Wi-Fi modifié : si l'adresse IP change, relance « Scan du "
                      "réseau »")
@@ -11080,9 +11091,7 @@ class Appli(tk.Tk):
         if nom:
             self.noms_gen1[cle] = nom
         self._nommer_dans_livebox(p["ip"], nom, r)
-        self.ui(lambda: self.liste.exists(cle) and (
-            self.liste.set(cle, "nom", nom),
-            self.liste.set(cle, "etat", "mise à jour…" if lancees else "configuré")))
+        self.ui(lambda: self.liste.exists(cle) and self.liste.set(cle, "nom", nom))
         self.log("Terminé.")
         if not wifi_change:
             self._sauvegarder_plus_tard(p["ip"], [r["mdp"], self._mdp_de(p, r),
@@ -11133,7 +11142,7 @@ class Appli(tk.Tk):
         infos = {k: v for k, v in ancien.items() if k not in ("ip", "ssid", "cle")}
         infos["auth"] = auth
         self._mettre_prise("id:" + info["id"], ip, nom=nom, modele=info.get("app", ""),
-                           fw=info.get("ver", ""), etat="configuré", infos=infos)
+                           fw=info.get("ver", ""), infos=infos)
 
     def _configurer_existante(self, cle, p, r):
         if p.get("gen") == 1:
@@ -11152,6 +11161,8 @@ class Appli(tk.Tk):
             dev.definir_mot_de_passe(r["mdp"], info["id"])
             self.log("  ✓ mot de passe défini (utilisateur admin)")
             self._oublier_mdp_propre(cle)
+            if cle in self.prises:
+                self.prises[cle]["auth"] = True  # la colonne « Mot de passe » suit
         # nom affiché : celui envoyé, sinon celui que l'appareil a déjà
         nom_final = (r["nom"] if self._nom_envoye(r) else "") or info.get("name") or ""
         if wifi_change:
@@ -11170,8 +11181,7 @@ class Appli(tk.Tk):
             mise_a_jour_ou_redemarrage(dev, redemarrer, maj, self.log)
             self._nommer_dans_livebox(p["ip"], nom_final, r)
         self.ui(lambda: self._mettre_prise(cle, p["ip"], nom=nom_final,
-                                           modele=info.get("app", ""), fw=info.get("ver", ""),
-                                           etat="configuré"))
+                                           modele=info.get("app", ""), fw=info.get("ver", "")))
         self.log("Terminé.")
         if wifi_change:
             self.log("  · sauvegarde : fais « Relire (remplace le formulaire) » quand il est sur son "
