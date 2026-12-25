@@ -4183,6 +4183,17 @@ def mac_privee(mac):
     return len(mac) == 12 and bool(int(mac[:2], 16) & 2)
 
 
+def adresse_affichee(e, la):
+    """Colonne « Adresse IP » d'un appareil connu de la box (la : il est présent) : son adresse,
+    suivie de « (réservée) » si elle l'est, ou de la réservation si elle est différente."""
+    ip, reservee = e["ip"] or "", e.get("reservee") or ""
+    if not reservee:
+        return ip
+    if la and ip and ip != reservee:
+        return f"{ip} (réservée : {reservee})"
+    return f"{reservee} (réservée)"
+
+
 def date_box(texte):
     """Date de la Livebox (« 2024-03-12T10:11:12Z ») en secondes, None si elle n'en a pas."""
     try:
@@ -4947,7 +4958,7 @@ class Appli(tk.Tk):
         for c in cols:
             self.liste.heading(c, text=self.titres[c], command=lambda c=c: self._trier(c))
         self.liste.tag_configure("maj", foreground="#c0392b")  # mise à jour disponible
-        self.liste.tag_configure("box", foreground="#808080")  # autre équipement de la Livebox
+        self.liste.tag_configure("absent", foreground="#808080")  # absent du réseau
         self.fw = {}  # iid -> version du firmware installée
         # iid -> suite d'une mise à jour, montrée dans la colonne « Firmware » : "→ version…"
         # (en cours), "✓" (faite), "✗" (échec) ou "?" (pas confirmée) ; effacée par un scan
@@ -4984,8 +4995,8 @@ class Appli(tk.Tk):
             side="left", padx=2)
         self.texte_filtre = ttk.Label(bf, text="", foreground="gray")
         self.texte_filtre.pack(side="left", padx=(4, 2))
-        # les autres équipements connus de la Livebox, en gris sous les Shelly : leur nom dans
-        # la box peut être changé, rien d'autre (voir shelly_seulement)
+        # les autres équipements connus de la Livebox, sous les Shelly (absents en gris) :
+        # leur nom dans la box peut être changé, rien d'autre (voir shelly_seulement)
         self.v_autres = tk.BooleanVar(value=False)
         ligne = ttk.Frame(cadre)
         ligne.pack(fill="x", pady=(6, 0))
@@ -5919,7 +5930,7 @@ class Appli(tk.Tk):
         cliquée ; une ligne de texte par appareil sélectionné."""
         def valeur(cle):
             v = self.fw.get(cle, "") if col == "fw" else str(self.liste.set(cle, col))
-            return v.replace(" (réservée)", "").strip() if col == "ip" else v.strip()
+            return v.split(" (réservée")[0].strip() if col == "ip" else v.strip()
 
         choisis = set(self.liste.selection())
         valeurs = [v for v in (valeur(c) for c in self.liste.get_children() if c in choisis) if v]
@@ -6009,7 +6020,7 @@ class Appli(tk.Tk):
                 ("Ajouter une IP…", self.ajouter_ip),
                 None,
                 ("Sauvegarder la configuration de tous les appareils", self.sauvegarder_tous),
-                ("Lire les pièces dans Jeedom", self.lire_pieces),
+                ("Relire Jeedom (pièces, noms…)", self.lire_pieces),
                 ("Mémoriser le réseau…", self.memoriser_reseau),
                 ("Comparer le réseau…", self.comparer_reseau))),
             ("Appareil(s) sélectionné(s)", (
@@ -6243,6 +6254,7 @@ class Appli(tk.Tk):
         self.prises[cle] = {**self.prises.get(cle, {}), "ip": ip, "ssid": ssid, **(infos or {}),
                             "cle": cle}
         self._afficher_fw(cle)
+        self._afficher_ip([cle])
         self._afficher_ap([cle])
         self._filtrer([cle])
         self._prevoir_dns()
@@ -6263,6 +6275,26 @@ class Appli(tk.Tk):
         """Adresse MAC d'un Shelly d'après sa clé (elle termine l'identifiant), ou ""."""
         mac = re.search(r"([0-9A-Fa-f]{12})$", cle)
         return mac.group(1).upper() if mac else ""
+
+    def _afficher_ip(self, cles=None):
+        """Colonne « Adresse IP » des Shelly, avec leur réservation dans la Livebox."""
+        baux = {e["mac"]: e.get("reservee") for e in self.equip_box if e["mac"]}
+        for cle in (cles if cles is not None else list(self.prises)):
+            p = self.prises[cle]
+            # un Shelly neuf (ssid) est encore sur son propre Wi-Fi, pas sur celui de la box
+            reservee = baux.get(self._mac_de(cle)) if p["ssid"] is None else ""
+            v = adresse_affichee({"ip": p["ip"], "reservee": reservee}, True)
+            if self.liste.exists(cle) and self.liste.set(cle, "ip") != v:
+                self.liste.set(cle, "ip", v)
+
+    def _baux_lus(self, baux):
+        """Réservations relues dans la Livebox après un changement (None : illisibles)."""
+        if baux is None:
+            return
+        for e in self.equip_box:
+            e["reservee"] = baux.get(e["mac"], "")
+        self._montrer_autres()
+        self._afficher_ip()
 
     def _afficher_ap(self, cles=None):
         change = []
@@ -6390,10 +6422,7 @@ class Appli(tk.Tk):
         for cle, e in voulus.items():
             la = absences[cle] is None
             self._noter_absence(cle, absences[cle])
-            ip = e["ip"] or (e.get("reservee") or "" if la else "")
-            if not la and e.get("reservee"):
-                ip = f"{e['reservee']} (réservée)"
-            valeurs = {"nom": e["nom"], "ip": ip,
+            valeurs = {"nom": e["nom"], "ip": adresse_affichee(e, la),
                        "modele": " ".join(x for x in (
                            e["type"], "(MAC privée)" if mac_privee(e["mac"]) else "") if x),
                        "ap": self.ap_mac.get(e["mac"], "") if la else "",
@@ -6405,8 +6434,10 @@ class Appli(tk.Tk):
                            "câble" if not e.get("wifi") else
                            f"{e['signal']} dBm" if e.get("signal") is not None else "")}
             if cle not in self.autres:
-                self.liste.insert("", "end", iid=cle, tags=("box",),
-                                  values=("",) * len(self.titres))
+                self.liste.insert("", "end", iid=cle, values=("",) * len(self.titres))
+            tags = () if la else ("absent",)
+            if tuple(self.liste.item(cle, "tags")) != tags:
+                self.liste.item(cle, tags=tags)
             for col, v in valeurs.items():
                 if self.liste.set(cle, col) != v:
                     self.liste.set(cle, col, v)
@@ -7073,7 +7104,8 @@ class Appli(tk.Tk):
 
     def _afficher_fw(self, cle):
         """Firmware en rouge, avec ▲, quand une version plus récente existe ; suivi de ✓, ✗ ou ?
-        après une mise à jour. Pendant celle-ci : la version en cours d'installation."""
+        après une mise à jour. Pendant celle-ci : la version en cours d'installation.
+        Ligne en gris si l'appareil est absent."""
         if not self.liste.exists(cle):
             return
         fw, suivi = self.fw.get(cle, ""), self.suivi_fw.get(cle, "")
@@ -7082,12 +7114,9 @@ class Appli(tk.Tk):
             self.liste.item(cle, tags=())
             return
         fw = f"{fw} {suivi}".strip()
-        if self.maj_dispo.get(cle):
-            self.liste.set(cle, "fw", f"▲ {fw}")
-            self.liste.item(cle, tags=("maj",))
-        else:
-            self.liste.set(cle, "fw", fw)
-            self.liste.item(cle, tags=())
+        maj = self.maj_dispo.get(cle)
+        self.liste.set(cle, "fw", f"▲ {fw}" if maj else fw)
+        self.liste.item(cle, tags=("absent",) if cle in self.absent else ("maj",) if maj else ())
 
     def _maj_bouton_firmware(self):
         if self.occupe:
@@ -7739,6 +7768,7 @@ class Appli(tk.Tk):
         self.noms_box.update(noms)
         self.equip_box[:] = equip
         self._montrer_autres()
+        self._afficher_ip()
         self._afficher_fabricants()
         self._lancer_presence()
 
@@ -9547,6 +9577,7 @@ class Appli(tk.Tk):
                     self.log(f"  ✗ {nom} : {e}")
                     echecs.append(f"{nom} : {e}")
             baux = box.baux_fixes()
+            self.ui(lambda: self._baux_lus(baux))
             self.ui(lambda: relu({}, baux))
             self._bilan_box(echecs, relancer)
         finally:
@@ -9566,6 +9597,7 @@ class Appli(tk.Tk):
                     self.log(f"  ✗ {nom} : {e}")
                     echecs.append(f"{nom} : {e}")
             baux = box.baux_fixes()
+            self.ui(lambda: self._baux_lus(baux))
             self.ui(lambda: relu({}, baux))
             self._bilan_box(echecs, relancer)
         finally:
@@ -9732,7 +9764,7 @@ class Appli(tk.Tk):
             f"{e['jeedom_piece'] or 'aucune'}" if e else
             "pas encore d'équipement dans Jeedom : coche la ligne ci-dessous pour le créer avec "
             "ce nom et cette pièce" if cle in self.equip_jeedom else
-            "équipement pas encore lu dans Jeedom (menu « Lire les pièces dans Jeedom »)"))
+            "équipement pas encore lu dans Jeedom (menu « Relire Jeedom »)"))
 
     def _maj_ligne_dns(self, cle):
         """Ligne « Nom DNS » : celui de l'appareil sélectionné. Propre à un seul appareil : une
