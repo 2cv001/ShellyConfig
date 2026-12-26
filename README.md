@@ -83,7 +83,7 @@ Configuration.
 
 **Livebox** (Orange, facultatif)
 - Renomme les équipements dans la box.
-- Réserve ou libère leurs adresses IP.
+- Réserve ou libère leurs adresses IP, même s'ils sont absents, et propose une adresse libre.
 - Supprime de la box un équipement absent qui ne sert plus, avec sa réservation (clic droit).
 
 **Capteurs Bluetooth** (Shelly BLU)

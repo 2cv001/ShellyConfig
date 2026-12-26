@@ -5553,6 +5553,9 @@ class Appli(tk.Tk):
             self.corps_box, text="Mettre l'actuelle",  # avec l'adresse : _maj_panneau
             command=lambda: self.v_box["reservee"].set(self.autres[self.cle_box]["ip"]))
         self.bt_ip_box.grid(row=n, column=1, sticky="e", padx=(6, 0), pady=1)
+        ttk.Button(self.corps_box, text="Proposer une adresse libre",
+                   command=self._proposer_adresse).grid(
+            row=len(self.LIGNES_BOX), column=1, sticky="w", padx=(6, 0), pady=1)
         self.aide_box = ttk.Label(f, foreground="gray", wraplength=400)
         self.cle_box, self.lu_box = None, {}  # équipement montré, valeurs lues dans la box
         self.depart_box = {}  # valeurs inscrites au départ : sans réservation, l'adresse actuelle
@@ -5613,11 +5616,46 @@ class Appli(tk.Tk):
             + (f"Adresse réservée : {lu['reservee']} ; champ vidé = réservation retirée. "
                if lu["reservee"] else
                "Pas de réservation : coche la case pour que la Livebox lui donne toujours "
-               "l'adresse inscrite. ")
+               "l'adresse inscrite. " if e["ip"] else
+               "Pas de réservation : tape une adresse, ou clique « Proposer une adresse libre ». ")
             + "Si elle est déjà prise, rien n'est envoyé et une adresse libre est proposée.\n"
             "Nom DNS : lettres sans accent, chiffres et tirets ; il marche avec ou sans .home.\n"
             "Ces réglages sont faits dans la box : l'équipement lui-même ne reçoit rien."))
         self.aide_box.pack(anchor="w", pady=(4, 0))
+
+    def _proposer_adresse(self):
+        """Bouton « Proposer une adresse libre » : la met dans le formulaire, sans rien envoyer.
+        Sert surtout pour un équipement absent, qui n'a pas d'adresse actuelle."""
+        if self.occupe:
+            messagebox.showinfo("Livebox", "Une opération est en cours : attends qu'elle se "
+                                           "termine.")
+            return
+        mdp = self._secret_session(
+            "livebox", "Livebox", "Mot de passe administrateur de la Livebox :",
+            sans_redemander=True)
+        if mdp and self.cle_box:
+            self._tache(self._chercher_adresse, self.cle_box, mdp)
+
+    def _chercher_adresse(self, cle, mdp):
+        self.log("Livebox : recherche d'une adresse libre…")
+        box = self._connexion_box(mdp)
+        try:
+            equip, baux, plage = box.equipements(), box.baux_fixes(), box.plage_dhcp()
+        finally:
+            box.fermer()
+        if baux is None:
+            raise ErreurShelly("réservations non lues dans la Livebox : pas d'adresse proposée")
+        reseau = {"base": "192.168.1", "baux": baux, "plage": plage,
+                  "occupees": {x["ip"]: (x["nom"], x["mac"], x["actif"]) for x in equip
+                               if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", x["ip"] or "")}}
+        libre = adresse_libre(reseau, None)  # None : une autre que celle qu'il a déjà
+        if not libre:
+            self.log("  ✗ aucune adresse libre au-delà de la plage distribuée par la box")
+            self.prevenir("Livebox", "Aucune adresse libre trouvée au-delà de la plage que la "
+                                     "Livebox distribue automatiquement.")
+            return
+        self.log(f"  ✓ {libre} est libre : « Envoyer vers » la réservera (rien n'est encore changé)")
+        self.ui(lambda: self.cle_box == cle and self.v_box["reservee"].set(libre))
 
     @staticmethod
     def _dns_pris(dns, ip, equip=(), cle=None):
