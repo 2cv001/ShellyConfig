@@ -4185,10 +4185,11 @@ def mac_privee(mac):
 
 def adresse_affichee(e, la):
     """Colonne « Adresse IP » d'un appareil connu de la box (la : il est présent) : son adresse,
-    suivie de « (réservée) » si elle l'est, ou de la réservation si elle est différente."""
+    suivie de « (réservée) » si elle l'est, ou de la réservation si elle est différente.
+    « sans adresse » : la box le dit présent, mais sans adresse IP."""
     ip, reservee = e["ip"] or "", e.get("reservee") or ""
     if not reservee:
-        return ip
+        return ip or ("sans adresse" if la else "")
     if la and ip and ip != reservee:
         return f"{ip} (réservée : {reservee})"
     return f"{reservee} (réservée)"
@@ -5014,6 +5015,7 @@ class Appli(tk.Tk):
         self._dns_en_cours = False
         self.noms_box = {}  # IP -> nom de l'équipement dans la Livebox
         self._noms_box_en_cours = False
+        self._box_lue = 0.0  # début de la dernière lecture de la Livebox (time.monotonic)
         self._apres_box = []  # à faire après la lecture de la Livebox en cours
         self.v_filtre.trace_add("write", lambda *a: self._filtrer())
         self.ap_mac = {}  # MAC -> nom du point d'accès Wi-Fi (box ou répéteur), d'après la box
@@ -6494,6 +6496,9 @@ class Appli(tk.Tk):
     RATES_ABSENT = 3  # vérifications sans réponse avant « absent » (un téléphone en veille
     #                   peut en manquer une)
 
+    RELECTURE_BOX = 300  # secondes entre deux lectures de la Livebox pour les équipements
+    #                      qu'elle dit présents sans adresse IP (invérifiables par ARP)
+
     def _absence(self, e):
         """None si l'équipement de la box est là, sinon ses secondes d'absence (inf : durée
         inconnue). La vérification ARP l'emporte sur ce que la box disait à sa lecture."""
@@ -6523,7 +6528,16 @@ class Appli(tk.Tk):
     def _verifier_presence(self):
         """Chaque minute, si les autres équipements sont affichés : qui est là ?"""
         self.after(60000, self._verifier_presence)
+        self._relire_sans_adresse()
         self._lancer_presence()
+
+    def _relire_sans_adresse(self):
+        """Équipement présent selon la box, mais sans adresse à vérifier : seule une nouvelle
+        lecture de la Livebox dit s'il est parti ou s'il a reçu une adresse."""
+        if (not self.occupe and time.monotonic() - self._box_lue >= self.RELECTURE_BOX
+                and any(e["actif"] and not e["ip"] and not e.get("reservee")
+                        for e in self.autres.values())):
+            self._lancer_noms_box()
 
     def _lancer_presence(self):
         if self._presence_en_cours or not self.autres:
@@ -7802,6 +7816,7 @@ class Appli(tk.Tk):
         if self._noms_box_en_cours or not self.session.get("livebox"):
             return
         self._noms_box_en_cours = True
+        self._box_lue = time.monotonic()
         threading.Thread(target=self._lire_noms_box, args=(self.session["livebox"],),
                          daemon=True).start()
 
