@@ -4713,13 +4713,19 @@ class TableauFige(ttk.Treeview):
     Tk ne sait pas figer une colonne : elle est affichée par un second tableau (self.fixe),
     à gauche, tenu à jour par les méthodes ci-dessous. Le reste du programme ne connaît que
     celui-ci, qui garde toutes les colonnes et la sélection.
-    Les autres colonnes se déplacent en glissant leur titre (au_deplacement : appelé après)."""
+    Les autres colonnes se déplacent en glissant leur titre (au_deplacement : appelé après).
+    La colonne fixe s'élargit en tirant le bord droit de son titre."""
 
     def __init__(self, parent, columns, largeurs, au_deplacement=None, **kw):
         super().__init__(parent, columns=columns, show="headings", **kw)
         self.fige, self.origine = columns[0], tuple(zip(columns, largeurs))
         self.au_deplacement = au_deplacement
+        # cadre qui donne sa largeur à la colonne fixe : un tableau déjà affiché ne change pas
+        # de taille avec ses colonnes (créé avant lui, pour rester dessous)
+        self._cadre_fixe = ttk.Frame(parent)
+        self._cadre_fixe.pack_propagate(False)
         self.fixe = ttk.Treeview(parent, columns=columns[:1], show="headings", takefocus=0, **kw)
+        self._bordure = self.fixe.winfo_reqwidth() - self.fixe.column(self.fige, "width")
         for c, w in self.origine:
             # stretch=False : une colonne garde sa largeur, la barre du bas prend le relais
             self.column(c, width=w, stretch=False)
@@ -4728,7 +4734,8 @@ class TableauFige(ttk.Treeview):
         horizontal = ttk.Scrollbar(parent, orient="horizontal", command=self.xview)
         self.configure(yscrollcommand=self._defile, xscrollcommand=horizontal.set)
         self.fixe.configure(yscrollcommand=lambda a, b: self._aligner(self, a))
-        self.fixe.grid(row=0, column=0, sticky="ns")
+        self._cadre_fixe.grid(row=0, column=0, sticky="ns")
+        self.fixe.pack(in_=self._cadre_fixe, fill="both", expand=True)
         self.grid(row=0, column=1, sticky="nsew")
         self._vertical.grid(row=0, column=2, sticky="ns")
         horizontal.grid(row=1, column=1, sticky="ew")
@@ -4741,8 +4748,52 @@ class TableauFige(ttk.Treeview):
         for t in (self, self.fixe):
             t.bind("<Shift-MouseWheel>", self._molette)
         self._dernier_clic, self._double_clic = (None, 0), None
+        # avant colonnes_deplacables : le bord de la colonne fixe passe en premier
+        self._tire = None  # bord en cours de déplacement : (x de départ, largeur de départ)
+        for t in (self, self.fixe):
+            t.bind("<Motion>", self._survol_bord, add="+")
+            t.bind("<Button-1>", self._prendre_bord, add="+")
+            t.bind("<B1-Motion>", self._tirer_bord, add="+")
+            t.bind("<ButtonRelease-1>", self._lacher_bord, add="+")
         colonnes_deplacables(self, au_deplacement=lambda: self.au_deplacement
                              and self.au_deplacement())
+
+    # ---- largeur de la colonne fixe ----
+    def _sur_bord(self, e):
+        """La souris est sur le bord droit du titre de la colonne fixe (d'un côté ou de
+        l'autre : il est entre les deux tableaux)."""
+        if e.widget.identify_region(10, e.y) not in ("heading", "separator"):
+            return False
+        return e.x >= self.fixe.winfo_width() - 7 if e.widget is self.fixe else e.x < 4
+
+    def _survol_bord(self, e):
+        if self._tire or self._sur_bord(e):
+            e.widget.configure(cursor="sb_h_double_arrow")
+            return "break"
+        if e.widget is self.fixe and str(e.widget.cget("cursor")):
+            e.widget.configure(cursor="")
+        return None
+
+    def _prendre_bord(self, e):
+        self._tire = ((e.x_root, self.column(self.fige, "width")) if self._sur_bord(e)
+                      else None)
+        return "break" if self._tire else None
+
+    def _tirer_bord(self, e):
+        if not self._tire:
+            return None
+        x, largeur = self._tire
+        # il reste toujours de la place pour les autres colonnes
+        maxi = max(40, min(1000, self.fixe.winfo_width() + self.winfo_width() - 150))
+        self.column(self.fige, width=min(max(largeur + e.x_root - x, 40), maxi))
+        return "break"
+
+    def _lacher_bord(self, e):
+        if not self._tire:
+            return None
+        self._tire = None
+        e.widget.configure(cursor="")
+        return "break"
 
     # ---- la colonne fixe suit le tableau ----
     @staticmethod
@@ -4831,7 +4882,10 @@ class TableauFige(ttk.Treeview):
 
     def column(self, column, option=None, **kw):
         if column == self.fige:
-            return self.fixe.column(column, option, **kw)
+            rep = self.fixe.column(column, option, **kw)
+            if "width" in kw:
+                self._cadre_fixe.configure(width=kw["width"] + self._bordure)
+            return rep
         return super().column(column, option, **kw)
 
     # ---- ordre et largeur des colonnes ----
