@@ -584,7 +584,7 @@ def ecrire_sauvegarde(mac, sauvegarde):
 # --------------------------------------------------------------------------
 # Réseaux mémorisés : {"date", "nom", "box" (équipements de la Livebox compris),
 # "appareils": {MAC: {"nom", "nom_box", "modele", "ip", "reservee", "ap", "fw", "present",
-# "shelly"}}}
+# "shelly", "cols" (textes des colonnes de la liste principale ; pas dans les anciens)}}}
 # --------------------------------------------------------------------------
 def lire_reseaux():
     """Réseaux mémorisés ; ValueError si le fichier est abîmé (ne pas l'écraser alors)."""
@@ -6438,6 +6438,21 @@ class Appli(tk.Tk):
         self.log("Lecture des équipements de la Livebox…")
         self._lancer_noms_box()
 
+    def _valeurs_autre(self, e, absence):
+        """Colonnes de la liste pour un équipement de la box (sauf « Nom DNS » : _dns_de)."""
+        la = absence is None
+        return {"nom": e["nom"], "ip": adresse_affichee(e, la),
+                "modele": " ".join(x for x in (
+                    e["type"], "(MAC privée)" if mac_privee(e["mac"]) else "") if x),
+                "ap": self.ap_mac.get(e["mac"], "") if la else "",
+                "absent": self._texte_absence(absence),
+                "mac": mac_lisible(e["mac"]),
+                "fabricant": fabricant(e["mac"]), "systeme": e.get("systeme", ""),
+                # signal vu par la box (ces appareils ne sont pas interrogés)
+                "signal": "" if not la else (
+                    "câble" if not e.get("wifi") else
+                    f"{e['signal']} dBm" if e.get("signal") is not None else "")}
+
     def _montrer_autres(self):
         """Met à jour les lignes des autres équipements (aucune si la case est décochée)."""
         voulus = {}
@@ -6460,17 +6475,7 @@ class Appli(tk.Tk):
         for cle, e in voulus.items():
             la = absences[cle] is None
             self._noter_absence(cle, absences[cle])
-            valeurs = {"nom": e["nom"], "ip": adresse_affichee(e, la),
-                       "modele": " ".join(x for x in (
-                           e["type"], "(MAC privée)" if mac_privee(e["mac"]) else "") if x),
-                       "ap": self.ap_mac.get(e["mac"], "") if la else "",
-                       "absent": self._texte_absence(absences[cle]),
-                       "mac": mac_lisible(e["mac"]),
-                       "fabricant": fabricant(e["mac"]), "systeme": e.get("systeme", ""),
-                       # signal vu par la box (ces appareils ne sont pas interrogés)
-                       "signal": "" if not la else (
-                           "câble" if not e.get("wifi") else
-                           f"{e['signal']} dBm" if e.get("signal") is not None else "")}
+            valeurs = self._valeurs_autre(e, absences[cle])
             if cle not in self.autres:
                 self.liste.insert("", "end", iid=cle, values=("",) * len(self.titres))
             tags = () if la else ("absent",)
@@ -6604,11 +6609,13 @@ class Appli(tk.Tk):
         affichés ou non."""
         box, appareils = {e["mac"]: e for e in self.equip_box if e["mac"]}, {}
         for mac, e in box.items():
+            absence = self._absence(e)
             appareils[mac] = {
                 "nom": e["nom"] or e.get("dhcp") or "", "nom_box": e["nom"], "modele": e["type"],
                 "ip": e["ip"], "reservee": e.get("reservee") or "",
-                "ap": self.ap_mac.get(mac, ""), "fw": "", "present": self._absence(e) is None,
-                "shelly": False}
+                "ap": self.ap_mac.get(mac, ""), "fw": "", "present": absence is None,
+                "shelly": False,
+                "cols": {**self._valeurs_autre(e, absence), "dns": self._dns_de(e)}}
         for cle, p in self.prises.items():
             if p["ssid"] is not None or not self.liste.exists(cle):
                 continue  # Shelly neuf, pas encore sur le réseau
@@ -6619,7 +6626,8 @@ class Appli(tk.Tk):
                 "nom_box": e.get("nom") or "", "modele": self.liste.set(cle, "modele"),
                 "ip": p["ip"], "reservee": e.get("reservee") or "",
                 "ap": self.liste.set(cle, "ap"), "fw": self.fw.get(cle, ""),
-                "present": cle not in self.absent, "shelly": True}
+                "present": cle not in self.absent, "shelly": True,
+                "cols": {c: str(self.liste.set(cle, c)).strip() for c in self.titres}}
         return {"date": time.strftime("%Y-%m-%d %H:%M"), "nom": "", "box": bool(box),
                 "appareils": appareils}
 
@@ -6681,10 +6689,31 @@ class Appli(tk.Tk):
             return
         self._fenetre_comparer(tout)
 
+    @staticmethod
+    def _colonnes_comparees(mac, x, y):
+        """Textes des colonnes de la liste principale pour une ligne de la comparaison : état le
+        plus récent, ou l'ancien s'il n'y en a plus. x, y : états avant et après, ou None."""
+        d = y or x
+        cols = dict(d.get("cols") or {
+            "modele": d["modele"] + (" (MAC privée)" if not d["shelly"] and mac_privee(mac)
+                                     else ""),
+            "ap": d["ap"], "fw": d["fw"], "fabricant": fabricant(mac)})
+        cols["nom"] = d["nom"]
+        if x and y and x["shelly"] and not y["shelly"]:
+            # un Shelly éteint n'est plus connu que par la box : ce qui ne dépend pas de son
+            # état vient de l'ancien
+            vieux = x.get("cols") or {}
+            cols.update(nom=x["nom"], modele=x["modele"], fw=x["fw"],
+                        piece=vieux.get("piece", ""))
+        cols["nom"] = cols["nom"] or "sans nom"
+        cols["ip"] = adresse_affichee(d, d["present"])
+        cols["mac"] = mac_lisible(mac) if len(mac) == 12 else mac
+        return cols
+
     def _fenetre_comparer(self, tout):
         f = tk.Toplevel(self)
         f.title("Comparer le réseau")
-        f.geometry("1060x560")
+        f.geometry(f"{min(1500, self.winfo_screenwidth() - 60)}x600")
         cadre = ttk.Frame(f, padding=10)
         cadre.pack(fill="both", expand=True)
         haut = ttk.Frame(cadre)
@@ -6701,17 +6730,14 @@ class Appli(tk.Tk):
         resume.pack(anchor="w", pady=8)
         zone = ttk.Frame(cadre)
         zone.pack(fill="both", expand=True)
-        cols = (("quoi", "Changement", 125), ("nom", "Nom", 170), ("detail", "Détail", 330),
-                ("modele", "Modèle", 140), ("ip", "Adresse IP", 100), ("mac", "MAC", 125))
-        arbre = ttk.Treeview(zone, columns=[c for c, _, _ in cols], show="headings")
-        colonnes_deplacables(arbre, "comparaison")
-        for c, titre, largeur in cols:
+        # le nom (figé), ce qui a changé, puis les colonnes de la liste principale : celles qui
+        # y sont affichées, dans le même ordre et avec les mêmes largeurs
+        cols = [("nom", self.titres["nom"], self.liste.column("nom", "width")),
+                ("quoi", "Changement", 125), ("detail", "Détail", 330)]
+        cols += [(c, self.titres[c], self.liste.column(c, "width")) for c in self.liste.ordre()]
+        arbre = TableauFige(zone, [c for c, _, _ in cols], [n for _, _, n in cols])
+        for c, titre, _ in cols:
             arbre.heading(c, text=titre, anchor="w")
-            arbre.column(c, width=largeur, stretch=c == "detail")
-        barre = ttk.Scrollbar(zone, command=arbre.yview)
-        arbre.configure(yscrollcommand=barre.set)
-        barre.pack(side="right", fill="y")
-        arbre.pack(fill="both", expand=True)
         for quoi, couleur in (("Nouveau", "#d9f2d9"), ("Plus dans la liste", "#f8d0d0"),
                               ("Devenu absent", "#fde3cf"), ("Revenu", "#dcebfa"),
                               ("Modifié", "#fff5cc")):
@@ -6729,18 +6755,15 @@ class Appli(tk.Tk):
                 avant, apres = apres, avant
             lignes = comparer_reseaux(avant, apres)
             arbre.delete(*arbre.get_children())
-            nombres = {}
+            nombres, incomplet = {}, False
             for quoi, mac, x, y, detail in lignes:
                 nombres[quoi] = nombres.get(quoi, 0) + 1
                 if quoi == "Inchangé" and not v_tous.get():
                     continue
-                # un Shelly éteint n'est plus connu que par la box : son vrai nom est l'ancien
-                d = x if x and (not y or x["shelly"] and not y["shelly"]) else y
-                modele = d["modele"] + (" (MAC privée)" if not d["shelly"] and mac_privee(mac)
-                                        else "")
-                arbre.insert("", "end", tags=(quoi,), values=(
-                    quoi, d["nom"] or "sans nom", detail, modele, d["ip"] or d["reservee"],
-                    ":".join(mac[i:i + 2] for i in range(0, 12, 2)) if len(mac) == 12 else mac))
+                incomplet = incomplet or not (y or x).get("cols")
+                valeurs = dict(self._colonnes_comparees(mac, x, y), quoi=quoi, detail=detail)
+                arbre.insert("", "end", tags=(quoi,),
+                             values=[valeurs.get(c, "") for c, _, _ in cols])
             textes = [", ".join(f"{q} : {nombres[q]}" for q in CHANGEMENTS_RESEAU if q in nombres)
                       or "Rien à comparer."]
             if inverse:
@@ -6749,6 +6772,9 @@ class Appli(tk.Tk):
             if not (avant.get("box") and apres.get("box")):
                 textes.append("L'un des deux ne contient pas les équipements de la Livebox : seuls "
                               "les Shelly sont comparés.")
+            if incomplet:
+                textes.append("Colonnes vides : certains réseaux ont été mémorisés avant que le "
+                              "programme garde toutes les colonnes.")
             resume.configure(text="\n".join(textes))
 
         def remplir():
